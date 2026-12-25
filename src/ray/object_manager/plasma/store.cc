@@ -28,6 +28,7 @@
 
 #include "ray/object_manager/plasma/store.h"
 
+#include <atomic>
 #include <boost/bind/bind.hpp>
 #include <chrono>
 #include <climits>
@@ -108,7 +109,11 @@ PlasmaStore::PlasmaStore(instrumented_io_context &main_service,
             this->AddToClientObjectIds(
                 object_id, fallback_allocated_fd, request->client_);
           },
-          [this](const auto &request) { this->ReturnFromGet(request); }) {
+          [this](const auto &request) { this->ReturnFromGet(request); }),
+      physical_page_trimmer_(allocator_, [this]() ABSL_NO_THREAD_SAFETY_ANALYSIS {
+        mutex_.AssertHeld();
+        return HasPendingPrimaryCreate();
+      }) {
   ray::SetCloseOnExec(acceptor_);
 
   if (RayConfig::instance().event_stats_print_interval_ms() > 0 &&
@@ -122,14 +127,116 @@ PlasmaStore::PlasmaStore(instrumented_io_context &main_service,
 }
 
 // TODO(pcm): Get rid of this destructor by using RAII to clean up data.
-PlasmaStore::~PlasmaStore() {}
+PlasmaStore::~PlasmaStore() { Stop(); }
 
 void PlasmaStore::Start() {
   // Start listening for clients.
   DoAccept();
+  absl::MutexLock lock(&mutex_);
+  if (!stopped_) {
+    ApplyTrimScheduleDirective(physical_page_trimmer_.Start());
+  }
 }
 
-void PlasmaStore::Stop() { acceptor_.close(); }
+void PlasmaStore::Stop() {
+  alive_flag_->store(false, std::memory_order_release);
+  {
+    absl::MutexLock lock(&mutex_);
+    if (stopped_) {
+      return;
+    }
+    stopped_ = true;
+    ApplyTrimScheduleDirective(physical_page_trimmer_.Stop());
+    if (create_timer_) {
+      create_timer_->cancel();
+      create_timer_.reset();
+    }
+    if (stats_timer_) {
+      stats_timer_->cancel();
+      stats_timer_.reset();
+    }
+    if (metric_timer_) {
+      metric_timer_->cancel();
+      metric_timer_.reset();
+    }
+  }
+  boost::system::error_code ec;
+  acceptor_.close(ec);
+}
+
+bool PlasmaStore::HasPendingPrimaryCreate() const {
+  return create_request_queue_.NumPendingRequests() > 0;
+}
+
+void PlasmaStore::CancelPendingTrimCallback() {
+  ++trim_callback_generation_;
+  if (trim_timer_) {
+    trim_timer_->cancel();
+    trim_timer_.reset();
+  }
+}
+
+void PlasmaStore::ApplyTrimScheduleDirective(const TrimScheduleDirective &directive) {
+  if (directive.action == TrimScheduleAction::kKeep) {
+    return;
+  }
+
+  CancelPendingTrimCallback();
+  if (stopped_ || directive.action == TrimScheduleAction::kCancel) {
+    return;
+  }
+
+  const uint64_t expected_gen = trim_callback_generation_;
+  const auto alive = alive_flag_;
+
+  if (directive.action == TrimScheduleAction::kScheduleOomResume) {
+    io_context_.post(
+        [this, alive, expected_gen]() {
+          if (!alive->load(std::memory_order_acquire)) {
+            return;
+          }
+          absl::MutexLock lock(&mutex_);
+          if (stopped_ || trim_callback_generation_ != expected_gen) {
+            return;
+          }
+          ApplyTrimScheduleDirective(physical_page_trimmer_.OnOomResumeCallback());
+        },
+        "PlasmaStore.PhysicalTrimOomResume");
+    return;
+  }
+
+  const int64_t delay_ms = std::max<int64_t>(0, directive.delay_ms);
+  if (delay_ms == 0) {
+    io_context_.post(
+        [this, alive, expected_gen]() {
+          if (!alive->load(std::memory_order_acquire)) {
+            return;
+          }
+          absl::MutexLock lock(&mutex_);
+          if (stopped_ || trim_callback_generation_ != expected_gen) {
+            return;
+          }
+          ApplyTrimScheduleDirective(physical_page_trimmer_.OnTimerCallback());
+        },
+        "PlasmaStore.PhysicalTrimQuantum");
+    return;
+  }
+
+  trim_timer_ = execute_after(
+      io_context_,
+      [this, alive, expected_gen]() {
+        if (!alive->load(std::memory_order_acquire)) {
+          return;
+        }
+        absl::MutexLock lock(&mutex_);
+        if (stopped_ || trim_callback_generation_ != expected_gen) {
+          return;
+        }
+        trim_timer_.reset();
+        ApplyTrimScheduleDirective(physical_page_trimmer_.OnTimerCallback());
+      },
+      std::chrono::milliseconds(delay_ms));
+}
 
 // If this client is not already using the object, add the client to the
 // object's list of clients, otherwise do nothing.
@@ -159,10 +266,18 @@ PlasmaError PlasmaStore::HandleCreateObjectRequest(const std::shared_ptr<Client>
 
   if (device_num != 0) {
     RAY_LOG(ERROR) << "device_num != 0 but CUDA not enabled";
+    // Device-selection errors are explicitly NOT primary-arena OOM pressure.
     return PlasmaError::OutOfMemory;
   }
 
-  auto error = CreateObject(object_info, source, client, fallback_allocator, object);
+  bool observed_primary_oom = false;
+  auto error = CreateObject(
+      object_info, source, client, fallback_allocator, object, &observed_primary_oom);
+  if (observed_primary_oom || error == PlasmaError::OutOfMemory) {
+    // Any observed primary allocation OOM counts as allocation pressure even if
+    // a subsequent eviction retry or fallback allocation succeeded.
+    ApplyTrimScheduleDirective(physical_page_trimmer_.OnPrimaryAllocationPressure());
+  }
   if (error == PlasmaError::OutOfMemory) {
     RAY_LOG(DEBUG) << "Not enough memory to create the object " << object_info.object_id
                    << ", data_size=" << object_info.data_size
@@ -175,9 +290,10 @@ PlasmaError PlasmaStore::CreateObject(const ray::ObjectInfo &object_info,
                                       fb::ObjectSource source,
                                       const std::shared_ptr<Client> &client,
                                       bool fallback_allocator,
-                                      PlasmaObject *result) {
-  auto pair =
-      object_lifecycle_manager_.CreateObject(object_info, source, fallback_allocator);
+                                      PlasmaObject *result,
+                                      bool *observed_primary_oom) {
+  auto pair = object_lifecycle_manager_.CreateObject(
+      object_info, source, fallback_allocator, observed_primary_oom);
   auto entry = pair.first;
   auto error = pair.second;
   if (entry == nullptr) {
@@ -358,6 +474,9 @@ void PlasmaStore::DisconnectClient(const std::shared_ptr<Client> &client) {
   }
 
   create_request_queue_.RemoveDisconnectedClientRequests(client);
+  if (!HasPendingPrimaryCreate()) {
+    ApplyTrimScheduleDirective(physical_page_trimmer_.OnPrimaryCreatePressureCleared());
+  }
 }
 
 void PlasmaStore::HandleClientConnectionError(const std::shared_ptr<Client> &client,
@@ -379,9 +498,16 @@ Status PlasmaStore::ProcessClientMessage(const std::shared_ptr<Client> &client,
   // Process the different types of requests.
   switch (type) {
   case fb::MessageType::PlasmaCreateRequest: {
+    const auto create_start = std::chrono::steady_clock::now();
     const auto &object_id = GetCreateRequestObjectId(message);
     const auto &request = flatbuffers::GetRoot<fb::PlasmaCreateRequest>(input);
     const size_t object_size = request->data_size() + request->metadata_size();
+    const bool is_primary_device = (request->device_num() == 0);
+
+    // Notify trimmer of foreground Create traffic.
+    if (is_primary_device) {
+      ApplyTrimScheduleDirective(physical_page_trimmer_.OnForegroundRequest());
+    }
 
     // absl failed analyze mutex safety for lambda
     auto handle_create = [this, client, message](
@@ -402,15 +528,27 @@ Status PlasmaStore::ProcessClientMessage(const std::shared_ptr<Client> &client,
           error == PlasmaError::OK && result.device_num == 0) {
         static_cast<void>(client->SendFd(result.store_fd));
       }
+      if (!HasPendingPrimaryCreate()) {
+        ApplyTrimScheduleDirective(
+            physical_page_trimmer_.OnPrimaryCreatePressureCleared());
+      }
     } else {
       auto req_id =
           create_request_queue_.AddRequest(object_id, client, handle_create, object_size);
+      if (is_primary_device && create_timer_) {
+        ApplyTrimScheduleDirective(
+            physical_page_trimmer_.OnPrimaryAllocationPressure());
+      }
       RAY_LOG(DEBUG) << "Received create request for object " << object_id
                      << " assigned request ID " << req_id << ", " << object_size
                      << " bytes";
       ProcessCreateRequests();
       ReplyToCreateClient(client, object_id, req_id);
     }
+    const auto create_end = std::chrono::steady_clock::now();
+    const double create_ms =
+        std::chrono::duration<double, std::milli>(create_end - create_start).count();
+    physical_page_trimmer_.RecordCreateLatencyMs(create_ms);
   } break;
   case fb::MessageType::PlasmaCreateRetryRequest: {
     auto request = flatbuffers::GetRoot<fb::PlasmaCreateRetryRequest>(input);
@@ -427,6 +565,7 @@ Status PlasmaStore::ProcessClientMessage(const std::shared_ptr<Client> &client,
     RAY_RETURN_NOT_OK(SendAbortReply(client, object_id));
   } break;
   case fb::MessageType::PlasmaGetRequest: {
+    ApplyTrimScheduleDirective(physical_page_trimmer_.OnForegroundRequest());
     std::vector<ObjectID> object_ids_to_get;
     int64_t timeout_ms;
     ReadGetRequest(input, input_size, object_ids_to_get, &timeout_ms);
@@ -471,6 +610,7 @@ Status PlasmaStore::ProcessClientMessage(const std::shared_ptr<Client> &client,
     }
   } break;
   case fb::MessageType::PlasmaSealRequest: {
+    ApplyTrimScheduleDirective(physical_page_trimmer_.OnForegroundRequest());
     ObjectID object_id;
     ReadSealRequest(input, input_size, &object_id);
     SealObjects({object_id});
@@ -489,6 +629,8 @@ Status PlasmaStore::ProcessClientMessage(const std::shared_ptr<Client> &client,
     object_lifecycle_manager_.GetDebugDump(output_string_stream);
     output_string_stream << "\nEviction Stats:";
     output_string_stream << object_lifecycle_manager_.EvictionPolicyDebugString();
+    output_string_stream << "\n";
+    physical_page_trimmer_.GetDebugDump(output_string_stream);
     RAY_RETURN_NOT_OK(SendGetDebugStringReply(client, output_string_stream.str()));
   } break;
   default:
@@ -529,15 +671,27 @@ void PlasmaStore::ProcessCreateRequests() {
   }
 
   if (retry_after_ms > 0) {
+    if (HasPendingPrimaryCreate()) {
+      ApplyTrimScheduleDirective(physical_page_trimmer_.OnPrimaryAllocationPressure());
+    }
+    const auto alive = alive_flag_;
     // Try to process requests later, after space has been made.
     create_timer_ = execute_after(
         io_context_,
-        [this]() {
+        [this, alive]() {
+          if (!alive->load(std::memory_order_acquire)) {
+            return;
+          }
           absl::MutexLock lock(&mutex_);
+          if (stopped_) {
+            return;
+          }
           create_timer_ = nullptr;
           ProcessCreateRequests();
         },
         std::chrono::milliseconds(retry_after_ms));
+  } else if (!HasPendingPrimaryCreate()) {
+    ApplyTrimScheduleDirective(physical_page_trimmer_.OnPrimaryCreatePressureCleared());
   }
 }
 
@@ -570,20 +724,39 @@ bool PlasmaStore::IsObjectSpillable(const ObjectID &object_id) {
 
 void PlasmaStore::PrintAndRecordDebugDump() const {
   absl::MutexLock lock(&mutex_);
+  if (stopped_) {
+    return;
+  }
   RAY_LOG(INFO) << GetDebugDump();
+  const auto alive = alive_flag_;
   stats_timer_ = execute_after(
       io_context_,
-      [this]() { PrintAndRecordDebugDump(); },
+      [this, alive]() {
+        if (!alive->load(std::memory_order_acquire)) {
+          return;
+        }
+        PrintAndRecordDebugDump();
+      },
       std::chrono::milliseconds(RayConfig::instance().event_stats_print_interval_ms()));
 }
 
 void PlasmaStore::ScheduleRecordMetrics() const {
   absl::MutexLock lock(&mutex_);
+  if (stopped_) {
+    return;
+  }
   object_lifecycle_manager_.RecordMetrics();
+  physical_page_trimmer_.RecordMetrics();
 
+  const auto alive = alive_flag_;
   metric_timer_ = execute_after(
       io_context_,
-      [this]() { ScheduleRecordMetrics(); },
+      [this, alive]() {
+        if (!alive->load(std::memory_order_acquire)) {
+          return;
+        }
+        ScheduleRecordMetrics();
+      },
       // divide by 2 to make sure record happens before reporting
       // this also matches with  NodeManager::RecordMetrics interval
       std::chrono::milliseconds(RayConfig::instance().metrics_report_interval_ms() / 2));
@@ -601,6 +774,7 @@ std::string PlasmaStore::GetDebugDump() const {
   buffer << num_pending_requests << " pending objects of total size "
          << num_pending_bytes / 1024 / 1024 << "MB\n";
   object_lifecycle_manager_.GetDebugDump(buffer);
+  physical_page_trimmer_.GetDebugDump(buffer);
   return buffer.str();
 }
 

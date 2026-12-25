@@ -46,8 +46,10 @@ namespace {
 
 rpc::ErrorType MapPlasmaPutStatusToErrorType(const Status &status) {
   // Only the following should be returned from plasma put paths today.
+  // UnknownError can be returned when primary-arena backing admission fails
+  // with a non-capacity error (PlasmaError::BackingStoreError, e.g. ENOMEM).
   RAY_DCHECK(status.IsObjectStoreFull() || status.IsTransientObjectStoreFull() ||
-             status.IsOutOfDisk() || status.IsIOError())
+             status.IsOutOfDisk() || status.IsIOError() || status.IsUnknownError())
       << "Unexpected status from plasma put: " << status;
 
   if (status.IsObjectStoreFull() || status.IsTransientObjectStoreFull()) {

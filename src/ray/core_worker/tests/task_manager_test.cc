@@ -5991,5 +5991,104 @@ TEST_F(TaskManagerTest, TestErrorLogWhenPushErrorCallbackFails) {
 }
 #endif  // GTEST_HAS_STREAM_REDIRECTION
 
+TEST_F(TaskManagerTest, TestPlasmaBackingAdmissionErrorWrappingOnTaskReturn) {
+  auto run_case = [&](Status put_status, rpc::ErrorType expected_error_type) {
+    auto local_reference_counter = std::make_shared<ReferenceCounter>(
+        addr_,
+        publisher_.get(),
+        subscriber_.get(),
+        /*is_node_dead=*/[this](const NodeID &) { return node_died_; },
+        /*free_object_on_nodes_async=*/
+        [](const ObjectID &, const absl::flat_hash_set<NodeID> &) {},
+        *std::make_shared<ray::observability::FakeGauge>(),
+        *std::make_shared<ray::observability::FakeGauge>(),
+        /*lineage_pinning_enabled=*/true);
+    auto local_store =
+        std::make_shared<CoreWorkerMemoryStore>(io_context_.GetIoService(), clock_);
+    ray::observability::FakeRayEventRecorder recorder;
+    int put_calls = 0;
+    TaskManager test_manager(
+        *local_store,
+        *local_reference_counter,
+        /*put_in_local_plasma_callback=*/
+        [&](const RayObject &, const ObjectID &) {
+          ++put_calls;
+          return put_status;
+        },
+        /*retry_task_callback=*/[](TaskSpecification &, uint32_t) {},
+        /*queue_generator_resubmit=*/[](const TaskSpecification &) { return false; },
+        /*push_error_callback=*/
+        [](const JobID &, const std::string &, const std::string &, double) {
+          return Status::OK();
+        },
+        1024 * 1024 * 1024,
+        *task_event_buffer_fake_.get(),
+        recorder,
+        [](const ActorID &) -> std::shared_ptr<ray::rpc::CoreWorkerClientInterface> {
+          return nullptr;
+        },
+        fake_gcs_client_,
+        fake_task_by_state_counter_,
+        fake_total_lineage_bytes_gauge_,
+        fake_task_retry_submissions_counter_,
+        /*free_actor_object_callback=*/[](const ObjectID &) {},
+        /*set_direct_transport_metadata=*/[](const ObjectID &, const std::string &) {},
+        /*free_stale_unconsumed_generator_objects_async=*/
+        [](const ObjectID &, const absl::flat_hash_set<NodeID> &) {},
+        /*clock=*/clock_);
+
+    rpc::Address caller_address;
+    auto spec = CreateTaskHelper(/*num_returns=*/1, {});
+    const ObjectID return_id = spec.ReturnId(0);
+    // 1) First execution returns in plasma so `return_id` is recorded in
+    //    `reconstructable_return_ids_`.
+    test_manager.AddPendingTask(caller_address, spec, "", /*max_retries=*/2);
+    test_manager.MarkDependenciesResolved(spec.TaskId());
+    test_manager.MarkTaskWaitingForExecution(
+        spec.TaskId(), NodeID::FromRandom(), WorkerID::FromRandom());
+    rpc::PushTaskReply first_reply;
+    auto *first_ret = first_reply.add_return_objects();
+    first_ret->set_object_id(return_id.Binary());
+    first_ret->set_in_plasma(true);
+    test_manager.CompletePendingTask(
+        spec.TaskId(), first_reply, caller_address, /*is_application_error=*/false);
+
+    // 2) Resubmit for lineage reconstruction. On replay, an inline return for
+    //    a reconstructable plasma object calls `put_in_local_plasma_callback_`,
+    //    which invokes `MapPlasmaPutStatusToErrorType` when put fails.
+    std::vector<ObjectID> deps;
+    ASSERT_EQ(test_manager.ResubmitTask(spec.TaskId(), &deps), std::nullopt);
+    test_manager.MarkDependenciesResolved(spec.TaskId());
+    test_manager.MarkTaskWaitingForExecution(
+        spec.TaskId(), NodeID::FromRandom(), WorkerID::FromRandom());
+
+    rpc::PushTaskReply replay_reply;
+    auto *replay_ret = replay_reply.add_return_objects();
+    replay_ret->set_object_id(return_id.Binary());
+    replay_ret->set_in_plasma(false);
+    replay_ret->set_data("reconstructed_payload");
+
+    test_manager.CompletePendingTask(
+        spec.TaskId(), replay_reply, caller_address, /*is_application_error=*/false);
+
+    EXPECT_EQ(put_calls, 1);
+    std::vector<std::shared_ptr<RayObject>> results;
+    WorkerContext ctx(WorkerType::WORKER, WorkerID::FromRandom(), JobID::FromInt(0));
+    ASSERT_TRUE(local_store->Get({return_id}, 1, 100, ctx, &results).ok());
+    ASSERT_EQ(results.size(), 1U);
+    ASSERT_NE(results[0], nullptr);
+    rpc::ErrorType actual_err = rpc::ErrorType::NIL;
+    ASSERT_TRUE(results[0]->IsException(&actual_err));
+    EXPECT_EQ(actual_err, expected_error_type);
+    EXPECT_EQ(test_manager.NumPendingTasks(), 0);
+    local_reference_counter->RemoveLocalReference(return_id, nullptr);
+  };
+
+  // PlasmaError::BackingStoreFull -> Status::ObjectStoreFull -> OUT_OF_MEMORY.
+  run_case(Status::ObjectStoreFull("backing store full"), rpc::ErrorType::OUT_OF_MEMORY);
+  // PlasmaError::BackingStoreError -> Status::UnknownError -> WORKER_DIED (no DCHECK).
+  run_case(Status::UnknownError("backing store error"), rpc::ErrorType::WORKER_DIED);
+}
+
 }  // namespace core
 }  // namespace ray

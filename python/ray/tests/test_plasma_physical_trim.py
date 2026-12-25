@@ -1,0 +1,249 @@
+import hashlib
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+import numpy as np
+import pytest
+
+import ray
+from ray._common.test_utils import wait_for_condition
+from ray.exceptions import ObjectStoreFullError
+
+MIB = 1024 * 1024
+
+pytestmark = [
+    pytest.mark.skipif(
+        sys.platform != "linux",
+        reason="Plasma physical page reclamation is Linux tmpfs only.",
+    )
+]
+
+
+def _find_raylet_primary_plasma_backing_bytes(
+    plasma_dir_prefix: str = "/dev/shm",
+) -> int:
+    """Returns `st_blocks * 512` for the raylet's primary unlinked tmpfs arena fd."""
+    node = ray._private.worker._global_node
+    assert node is not None
+    raylet_proc = node.all_processes["raylet"][0].process
+    fd_dir = f"/proc/{raylet_proc.pid}/fd"
+    expected_prefix = os.path.join(plasma_dir_prefix, "plasma")
+    best_size = -1
+    best_backing = -1
+    for entry in os.listdir(fd_dir):
+        fd_path = os.path.join(fd_dir, entry)
+        try:
+            target = os.readlink(fd_path)
+        except OSError:
+            continue
+        if target.startswith(expected_prefix):
+            try:
+                st = os.stat(fd_path)
+            except OSError:
+                continue
+            # Pick the largest matching unlinked tmpfs arena file (the primary
+            # arena has st_size ~= object_store_memory).
+            if st.st_size > best_size:
+                best_size = st.st_size
+                best_backing = st.st_blocks * 512
+    assert (
+        best_backing >= 0
+    ), f"Could not locate raylet plasma fd matching {expected_prefix} in {fd_dir}"
+    return best_backing
+
+
+def _make_payload(size_bytes: int, seed: int) -> bytes:
+    rng = np.random.default_rng(seed)
+    return rng.integers(0, 256, size=size_bytes, dtype=np.uint8).tobytes()
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def test_disabled_dlfree_keeps_backing_while_enabled_reclaims_and_reuses():
+    """Linux E2E:
+    1) With trimming disabled (default), releasing/freeing objects does NOT
+       materially reduce the primary tmpfs fd's `st_blocks`.
+    2) With trimming enabled, backing drops below the pre-trim level, checksums
+       of neighboring live objects survive intact, and the removed range can be
+       admitted, written, read, and freed again across reuse cycles.
+    """
+    if not os.path.isdir("/dev/shm"):
+        pytest.skip("/dev/shm is not available")
+
+    # Control run: trimming disabled (default).
+    try:
+        ray.init(
+            num_cpus=1,
+            object_store_memory=128 * MIB,
+            _system_config={
+                "plasma_physical_trim_enabled": False,
+                "automatic_object_spilling_enabled": False,
+            },
+        )
+        live_ref = ray.put(_make_payload(2 * MIB, seed=1))
+        disposable = [ray.put(_make_payload(8 * MIB, seed=10 + i)) for i in range(6)]
+        backing_while_live = _find_raylet_primary_plasma_backing_bytes()
+        assert backing_while_live >= 48 * MIB
+
+        del disposable
+        # Trigger local GC and give raylet time to free chunks.
+        ray._private.internal_api.global_gc()
+        time.sleep(2.0)
+        backing_after_free_disabled = _find_raylet_primary_plasma_backing_bytes()
+        # dlfree alone does not punch holes in tmpfs.
+        assert backing_after_free_disabled >= backing_while_live - 4 * MIB
+        assert len(ray.get(live_ref)) == 2 * MIB
+    finally:
+        ray.shutdown()
+
+    # Enabled run: trimming reclaims physical tmpfs backing, preserves live
+    # neighbor checksums, and supports full recommit/reuse.
+    try:
+        ray.init(
+            num_cpus=1,
+            object_store_memory=128 * MIB,
+            _system_config={
+                "plasma_physical_trim_enabled": True,
+                "plasma_physical_trim_start_ratio": 0.50,
+                "plasma_physical_trim_stop_ratio": 0.60,
+                "plasma_physical_trim_low_ratio_grace_ms": 500,
+                "plasma_physical_trim_check_interval_ms": 200,
+                "plasma_physical_trim_quantum_bytes": 16 * MIB,
+                "plasma_physical_trim_syscall_bytes": 4 * MIB,
+                "automatic_object_spilling_enabled": False,
+            },
+        )
+        live_a_bytes = _make_payload(2 * MIB, seed=101)
+        live_b_bytes = _make_payload(2 * MIB, seed=202)
+        live_a_hash = _sha256(live_a_bytes)
+        live_b_hash = _sha256(live_b_bytes)
+
+        live_a = ray.put(live_a_bytes)
+        disposable = [ray.put(_make_payload(8 * MIB, seed=300 + i)) for i in range(6)]
+        live_b = ray.put(live_b_bytes)
+
+        backing_peak = _find_raylet_primary_plasma_backing_bytes()
+        assert backing_peak >= 48 * MIB
+
+        # Release disposable objects; trigger GC so dlmalloc frees them.
+        del disposable
+        ray._private.internal_api.global_gc()
+
+        # Wait for PhysicalPageTrimmer to reclaim tmpfs blocks.
+        wait_for_condition(
+            lambda: _find_raylet_primary_plasma_backing_bytes()
+            < backing_peak - 24 * MIB,
+            timeout=20,
+            retry_interval_ms=200,
+        )
+
+        # Neighboring live objects must remain byte-for-byte intact.
+        assert _sha256(ray.get(live_a)) == live_a_hash
+        assert _sha256(ray.get(live_b)) == live_b_hash
+
+        # Re-allocate, write, read, verify checksum, and free again in the
+        # previously removed range.
+        reuse_bytes = _make_payload(32 * MIB, seed=999)
+        reuse_hash = _sha256(reuse_bytes)
+        reused = ray.put(reuse_bytes)
+        assert _sha256(ray.get(reused)) == reuse_hash
+        assert _sha256(ray.get(live_a)) == live_a_hash
+        assert _sha256(ray.get(live_b)) == live_b_hash
+
+        backing_reused = _find_raylet_primary_plasma_backing_bytes()
+        assert backing_reused >= 32 * MIB
+
+        del reused
+        ray._private.internal_api.global_gc()
+        wait_for_condition(
+            lambda: _find_raylet_primary_plasma_backing_bytes()
+            < backing_reused - 16 * MIB,
+            timeout=20,
+            retry_interval_ms=200,
+        )
+        assert _sha256(ray.get(live_a)) == live_a_hash
+        assert _sha256(ray.get(live_b)) == live_b_hash
+    finally:
+        ray.shutdown()
+
+
+def test_capacity_exhaustion_returns_object_store_full_instead_of_sigbus():
+    """Linux E2E: when a size-capped tmpfs backing directory is exhausted after
+    trimming, `ray.put` returns ObjectStoreFullError rather than raising SIGBUS.
+
+    Uses a pre-mounted small tmpfs directory via `RAY_PLASMA_TEST_SMALL_TMPFS_DIR`
+    when provided, or attempts a temporary 32 MiB tmpfs mount when running with
+    CAP_SYS_ADMIN; otherwise skips cleanly.
+    """
+    small_tmpfs = os.environ.get("RAY_PLASMA_TEST_SMALL_TMPFS_DIR")
+    mounted_here = False
+    if not small_tmpfs:
+        small_tmpfs = tempfile.mkdtemp(prefix="ray_small_tmpfs_")
+        proc = subprocess.run(
+            ["mount", "-t", "tmpfs", "-o", "size=32m", "tmpfs", small_tmpfs],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            os.rmdir(small_tmpfs)
+            pytest.skip(
+                "Requires CAP_SYS_ADMIN or RAY_PLASMA_TEST_SMALL_TMPFS_DIR "
+                f"for small tmpfs capacity exhaustion test: {proc.stderr.strip()}"
+            )
+        mounted_here = True
+
+    filler_path = os.path.join(small_tmpfs, "external_pressure.bin")
+    try:
+        ray.init(
+            num_cpus=1,
+            object_store_memory=24 * MIB,
+            _plasma_directory=small_tmpfs,
+            _system_config={
+                "plasma_physical_trim_enabled": True,
+                "plasma_physical_trim_start_ratio": 0.50,
+                "plasma_physical_trim_stop_ratio": 0.60,
+                "plasma_physical_trim_low_ratio_grace_ms": 200,
+                "plasma_physical_trim_check_interval_ms": 100,
+                "automatic_object_spilling_enabled": False,
+            },
+        )
+        # Allocate, free, and wait for trimming to return backing to tmpfs.
+        ref = ray.put(_make_payload(12 * MIB, seed=7))
+        del ref
+        ray._private.internal_api.global_gc()
+        wait_for_condition(
+            lambda: _find_raylet_primary_plasma_backing_bytes(small_tmpfs) < 4 * MIB,
+            timeout=15,
+            retry_interval_ms=100,
+        )
+
+        # Consume remaining tmpfs space from an unrelated file so recommit hits ENOSPC.
+        with open(filler_path, "wb") as f:
+            chunk = b"\x55" * MIB
+            for _ in range(30):
+                try:
+                    f.write(chunk)
+                    f.flush()
+                except OSError:
+                    break
+
+        # Re-allocating into the removed range must fail cleanly with
+        # ObjectStoreFullError (no SIGBUS crash of raylet or worker).
+        with pytest.raises(ObjectStoreFullError):
+            ray.put(_make_payload(12 * MIB, seed=8))
+    finally:
+        if os.path.exists(filler_path):
+            os.remove(filler_path)
+        ray.shutdown()
+        if mounted_here:
+            subprocess.run(["umount", small_tmpfs], check=False)
+            os.rmdir(small_tmpfs)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main(["-sv", __file__]))
