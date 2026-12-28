@@ -103,6 +103,7 @@ struct Allocation {
 
   friend class PlasmaAllocator;
   friend class DummyAllocator;
+  friend class StoreTestAllocator;
   friend struct ObjectLifecycleManagerTest;
   FRIEND_TEST(ObjectStoreTest, PassThroughTest);
   FRIEND_TEST(EvictionPolicyTest, Test);

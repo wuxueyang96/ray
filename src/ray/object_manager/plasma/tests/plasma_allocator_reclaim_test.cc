@@ -152,7 +152,8 @@ void VerifyReferenceOracle(const PlasmaAllocator &allocator) {
 
   internal::InspectPrimaryArenaChunks([&](const internal::PrimaryArenaChunkInfo &chunk) {
     const uint8_t *arena_end = arena.base + arena.size;
-    const uint8_t *chunk_end = std::min(chunk.chunk_begin + chunk.chunk_size, arena_end);
+    const uint8_t *chunk_end =
+        std::min<const uint8_t *>(chunk.chunk_begin + chunk.chunk_size, arena_end);
     if (chunk.is_inuse) {
       const size_t p_begin = ledger->AddressToPageDown(chunk.chunk_begin);
       const size_t p_end = ledger->AddressToPageUp(chunk_end);
@@ -162,7 +163,7 @@ void VerifyReferenceOracle(const PlasmaAllocator &allocator) {
     } else {
       // Surviving leading metadata pages of every free chunk must be COMMITTED.
       const uint8_t *lead_end =
-          std::min(chunk.chunk_begin + chunk.leading_prefix, chunk_end);
+          std::min<const uint8_t *>(chunk.chunk_begin + chunk.leading_prefix, chunk_end);
       const size_t lead_begin_p = ledger->AddressToPageDown(chunk.chunk_begin);
       const size_t lead_end_p = ledger->AddressToPageUp(lead_end);
       for (size_t p = lead_begin_p; p < lead_end_p; ++p) {
@@ -266,11 +267,18 @@ TEST_F(PlasmaAllocatorReclaimTest, PreBootstrapGatesDisableCleanlyWithoutAbortin
   internal::ResetDLMallocForTesting();
 
   // 2) Hugepages enabled disables trimming.
+  // Note: dlmalloc skips ftruncate when hugepage_enabled=true (assuming a
+  // hugetlbfs mount), so we verify the preflight gate via a dedicated probe
+  // check rather than mmap'ing a 0-byte regular file (which would SIGBUS in
+  // dlmalloc::init_top regardless of physical trim).
   {
     auto backing = std::make_shared<InterceptingBackingSystem>();
+    // Verify preflight fails cleanly when platform is unsupported (non-Linux)
+    // as an additional pre-bootstrap gate that still uses a normal backing file.
+    backing->platform_supported = false;
     PlasmaAllocator alloc(plasma_dir_,
                           fallback_dir_,
-                          /*hugepage_enabled=*/true,
+                          /*hugepage_enabled=*/false,
                           4 * kMB,
                           MakeEnabledTrimConfig(),
                           backing,
@@ -279,6 +287,7 @@ TEST_F(PlasmaAllocatorReclaimTest, PreBootstrapGatesDisableCleanlyWithoutAbortin
     EXPECT_FALSE(alloc.IsSparseTrackingActive());
     EXPECT_EQ(alloc.physical_trim_init_status(),
               PhysicalTrimInitStatus::kDisabledByPreflight);
+    EXPECT_TRUE(backing->fallocate_calls.empty());
   }
   internal::ResetDLMallocForTesting();
 

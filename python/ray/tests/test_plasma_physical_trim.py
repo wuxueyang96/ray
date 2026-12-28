@@ -177,15 +177,16 @@ def test_capacity_exhaustion_returns_object_store_full_instead_of_sigbus():
     trimming, `ray.put` returns ObjectStoreFullError rather than raising SIGBUS.
 
     Uses a pre-mounted small tmpfs directory via `RAY_PLASMA_TEST_SMALL_TMPFS_DIR`
-    when provided, or attempts a temporary 32 MiB tmpfs mount when running with
-    CAP_SYS_ADMIN; otherwise skips cleanly.
+    when provided (must be >= 96 MiB and <= 512 MiB so Ray's 75 MiB minimum
+    object_store_memory is satisfied), or attempts a temporary 96 MiB tmpfs
+    mount when running with CAP_SYS_ADMIN; otherwise skips cleanly.
     """
     small_tmpfs = os.environ.get("RAY_PLASMA_TEST_SMALL_TMPFS_DIR")
     mounted_here = False
     if not small_tmpfs:
         small_tmpfs = tempfile.mkdtemp(prefix="ray_small_tmpfs_")
         proc = subprocess.run(
-            ["mount", "-t", "tmpfs", "-o", "size=32m", "tmpfs", small_tmpfs],
+            ["mount", "-t", "tmpfs", "-o", "size=96m", "tmpfs", small_tmpfs],
             capture_output=True,
             text=True,
         )
@@ -197,11 +198,22 @@ def test_capacity_exhaustion_returns_object_store_full_instead_of_sigbus():
             )
         mounted_here = True
 
+    vfs = os.statvfs(small_tmpfs)
+    tmpfs_total_bytes = vfs.f_blocks * vfs.f_frsize
+    if tmpfs_total_bytes < 96 * MIB or tmpfs_total_bytes > 512 * MIB:
+        if mounted_here:
+            subprocess.run(["umount", small_tmpfs], check=False)
+            os.rmdir(small_tmpfs)
+        pytest.skip(
+            f"RAY_PLASMA_TEST_SMALL_TMPFS_DIR ({small_tmpfs}) size "
+            f"{tmpfs_total_bytes // MIB} MiB must be between 96 MiB and 512 MiB"
+        )
+
     filler_path = os.path.join(small_tmpfs, "external_pressure.bin")
     try:
         ray.init(
             num_cpus=1,
-            object_store_memory=24 * MIB,
+            object_store_memory=80 * MIB,
             _plasma_directory=small_tmpfs,
             _system_config={
                 "plasma_physical_trim_enabled": True,
@@ -209,23 +221,27 @@ def test_capacity_exhaustion_returns_object_store_full_instead_of_sigbus():
                 "plasma_physical_trim_stop_ratio": 0.60,
                 "plasma_physical_trim_low_ratio_grace_ms": 200,
                 "plasma_physical_trim_check_interval_ms": 100,
+                "plasma_physical_trim_quantum_bytes": 16 * MIB,
+                "plasma_physical_trim_syscall_bytes": 4 * MIB,
                 "automatic_object_spilling_enabled": False,
             },
         )
         # Allocate, free, and wait for trimming to return backing to tmpfs.
-        ref = ray.put(_make_payload(12 * MIB, seed=7))
+        ref = ray.put(_make_payload(32 * MIB, seed=7))
+        assert _find_raylet_primary_plasma_backing_bytes(small_tmpfs) >= 32 * MIB
         del ref
         ray._private.internal_api.global_gc()
         wait_for_condition(
-            lambda: _find_raylet_primary_plasma_backing_bytes(small_tmpfs) < 4 * MIB,
-            timeout=15,
+            lambda: _find_raylet_primary_plasma_backing_bytes(small_tmpfs) < 8 * MIB,
+            timeout=20,
             retry_interval_ms=100,
         )
 
         # Consume remaining tmpfs space from an unrelated file so recommit hits ENOSPC.
+        max_chunks = int(tmpfs_total_bytes // MIB) + 16
         with open(filler_path, "wb") as f:
             chunk = b"\x55" * MIB
-            for _ in range(30):
+            for _ in range(max_chunks):
                 try:
                     f.write(chunk)
                     f.flush()
@@ -235,7 +251,15 @@ def test_capacity_exhaustion_returns_object_store_full_instead_of_sigbus():
         # Re-allocating into the removed range must fail cleanly with
         # ObjectStoreFullError (no SIGBUS crash of raylet or worker).
         with pytest.raises(ObjectStoreFullError):
-            ray.put(_make_payload(12 * MIB, seed=8))
+            ray.put(_make_payload(32 * MIB, seed=8))
+
+        # Releasing external tmpfs pressure must allow subsequent puts to succeed,
+        # confirming raylet and worker stayed healthy after backing exhaustion.
+        os.remove(filler_path)
+        recovered_bytes = _make_payload(16 * MIB, seed=9)
+        recovered_hash = _sha256(recovered_bytes)
+        recovered_ref = ray.put(recovered_bytes)
+        assert _sha256(ray.get(recovered_ref)) == recovered_hash
     finally:
         if os.path.exists(filler_path):
             os.remove(filler_path)

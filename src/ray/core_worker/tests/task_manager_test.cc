@@ -6007,12 +6007,17 @@ TEST_F(TaskManagerTest, TestPlasmaBackingAdmissionErrorWrappingOnTaskReturn) {
         std::make_shared<CoreWorkerMemoryStore>(io_context_.GetIoService(), clock_);
     ray::observability::FakeRayEventRecorder recorder;
     int put_calls = 0;
+    std::vector<rpc::ErrorType> recorded_error_types;
     TaskManager test_manager(
         *local_store,
         *local_reference_counter,
         /*put_in_local_plasma_callback=*/
-        [&](const RayObject &, const ObjectID &) {
+        [&](const RayObject &obj, const ObjectID &) {
           ++put_calls;
+          rpc::ErrorType err_type;
+          if (obj.IsException(&err_type)) {
+            recorded_error_types.push_back(err_type);
+          }
           return put_status;
         },
         /*retry_task_callback=*/[](TaskSpecification &, uint32_t) {},
@@ -6055,7 +6060,9 @@ TEST_F(TaskManagerTest, TestPlasmaBackingAdmissionErrorWrappingOnTaskReturn) {
 
     // 2) Resubmit for lineage reconstruction. On replay, an inline return for
     //    a reconstructable plasma object calls `put_in_local_plasma_callback_`,
-    //    which invokes `MapPlasmaPutStatusToErrorType` when put fails.
+    //    which invokes `MapPlasmaPutStatusToErrorType` when put fails, then
+    //    `MarkTaskReturnObjectsFailed` attempts to store the mapped error object
+    //    into plasma via the same callback.
     std::vector<ObjectID> deps;
     ASSERT_EQ(test_manager.ResubmitTask(spec.TaskId(), &deps), std::nullopt);
     test_manager.MarkDependenciesResolved(spec.TaskId());
@@ -6071,15 +6078,12 @@ TEST_F(TaskManagerTest, TestPlasmaBackingAdmissionErrorWrappingOnTaskReturn) {
     test_manager.CompletePendingTask(
         spec.TaskId(), replay_reply, caller_address, /*is_application_error=*/false);
 
-    EXPECT_EQ(put_calls, 1);
-    std::vector<std::shared_ptr<RayObject>> results;
-    WorkerContext ctx(WorkerType::WORKER, WorkerID::FromRandom(), JobID::FromInt(0));
-    ASSERT_TRUE(local_store->Get({return_id}, 1, 100, ctx, &results).ok());
-    ASSERT_EQ(results.size(), 1U);
-    ASSERT_NE(results[0], nullptr);
-    rpc::ErrorType actual_err = rpc::ErrorType::NIL;
-    ASSERT_TRUE(results[0]->IsException(&actual_err));
-    EXPECT_EQ(actual_err, expected_error_type);
+    // First call is for the reconstructed payload; second call is
+    // MarkTaskReturnObjectsFailed trying to write the mapped error object into
+    // plasma with the exact error type produced by MapPlasmaPutStatusToErrorType.
+    EXPECT_EQ(put_calls, 2);
+    ASSERT_EQ(recorded_error_types.size(), 1U);
+    EXPECT_EQ(recorded_error_types[0], expected_error_type);
     EXPECT_EQ(test_manager.NumPendingTasks(), 0);
     local_reference_counter->RemoveLocalReference(return_id, nullptr);
   };

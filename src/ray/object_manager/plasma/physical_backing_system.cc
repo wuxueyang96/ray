@@ -281,7 +281,7 @@ class DefaultPhysicalBackingSystem final : public PhysicalBackingSystemInterface
 }  // namespace
 
 PhysicalPageTrimConfig PhysicalPageTrimConfig::FromRayConfig() {
-  const auto &cfg = RayConfig::instance();
+  auto &cfg = RayConfig::instance();
   PhysicalPageTrimConfig out;
   out.enabled = cfg.plasma_physical_trim_enabled();
   out.start_ratio = cfg.plasma_physical_trim_start_ratio();

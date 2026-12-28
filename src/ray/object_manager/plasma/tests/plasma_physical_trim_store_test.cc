@@ -113,6 +113,8 @@ class StoreTestBackingSystem : public PhysicalBackingSystemInterface {
   mutable std::atomic<int> remove_calls{0};
 };
 
+}  // namespace
+
 class StoreTestAllocator : public IAllocator {
  public:
   StoreTestAllocator(size_t num_pages,
@@ -209,6 +211,8 @@ class StoreTestAllocator : public IAllocator {
   int primary_alloc_calls = 0;
   int fallback_alloc_calls = 0;
 };
+
+namespace {
 
 class FakeQueueClient : public ClientInterface {
  public:
