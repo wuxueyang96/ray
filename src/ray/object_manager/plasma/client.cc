@@ -17,6 +17,9 @@
 
 #include "ray/object_manager/plasma/client.h"
 
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -26,6 +29,7 @@
 
 #include "ray/common/ray_config.h"
 #include "ray/common/status.h"
+#include "ray/object_manager/metrics.h"
 #include "ray/object_manager/plasma/connection.h"
 #include "ray/object_manager/plasma/plasma.h"
 #include "ray/object_manager/plasma/protocol.h"
@@ -34,6 +38,161 @@ namespace plasma {
 
 using plasma::flatbuf::MessageType;
 using plasma::flatbuf::PlasmaError;
+
+namespace {
+
+enum class PlasmaClientRequestType : size_t {
+  kCreate = 0,
+  kCreateImmediate = 1,
+  kGet = 2,
+  kSeal = 3,
+  kDelete = 4,
+  kAbort = 5,
+  kContains = 6,
+  kRelease = 7,
+  kCount = 8,
+};
+
+const char *PlasmaClientRequestTypeName(PlasmaClientRequestType type) {
+  switch (type) {
+  case PlasmaClientRequestType::kCreate:
+    return "Create";
+  case PlasmaClientRequestType::kCreateImmediate:
+    return "CreateImmediate";
+  case PlasmaClientRequestType::kGet:
+    return "Get";
+  case PlasmaClientRequestType::kSeal:
+    return "Seal";
+  case PlasmaClientRequestType::kDelete:
+    return "Delete";
+  case PlasmaClientRequestType::kAbort:
+    return "Abort";
+  case PlasmaClientRequestType::kContains:
+    return "Contains";
+  case PlasmaClientRequestType::kRelease:
+    return "Release";
+  case PlasmaClientRequestType::kCount:
+    return "Unknown";
+  }
+  return "Unknown";
+}
+
+bool ParsePlasmaClientRequestTypeName(const std::string &name,
+                                      PlasmaClientRequestType *out) {
+  for (size_t i = 0; i < static_cast<size_t>(PlasmaClientRequestType::kCount); ++i) {
+    const auto candidate = static_cast<PlasmaClientRequestType>(i);
+    if (name == PlasmaClientRequestTypeName(candidate)) {
+      *out = candidate;
+      return true;
+    }
+  }
+  return false;
+}
+
+class PlasmaClientLatencyMetrics {
+ public:
+  static constexpr double kNanosPerMsDouble = 1000000.0;
+
+  static PlasmaClientLatencyMetrics &Instance() {
+    static auto *instance = new PlasmaClientLatencyMetrics();
+    return *instance;
+  }
+
+  void Record(PlasmaClientRequestType type, double latency_ms) {
+    if (latency_ms < 0.0) {
+      return;
+    }
+    const std::string tag_value(PlasmaClientRequestTypeName(type));
+    request_latency_ms_hist_.Record(latency_ms, {{"RequestType", tag_value}});
+
+    const size_t idx = static_cast<size_t>(type);
+    const uint64_t latency_ns = static_cast<uint64_t>(latency_ms * kNanosPerMsDouble);
+    auto &max_ns = max_latency_ns_[idx];
+    uint64_t prev = max_ns.load(std::memory_order_relaxed);
+    while (latency_ns > prev &&
+           !max_ns.compare_exchange_weak(prev, latency_ns, std::memory_order_relaxed)) {
+    }
+    observed_[idx].store(true, std::memory_order_release);
+  }
+
+  // Re-emits the current monotonic peak latency per observed RequestType to the
+  // supplied gauge. Called periodically by CoreWorker / ObjectManager so that
+  // OpenTelemetry gauge clearing between export cycles does not drop the series
+  // and concurrent publishes (e.g. periodic tick vs. Disconnect) cannot
+  // overwrite a newer peak with an older reading.
+  void RecordPeriodicMaxLatency(ray::observability::MetricInterface &gauge) const {
+    if (!RayConfig::instance().plasma_physical_trim_enabled()) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(publish_mutex_);
+    for (size_t i = 0; i < static_cast<size_t>(PlasmaClientRequestType::kCount); ++i) {
+      if (!observed_[i].load(std::memory_order_acquire)) {
+        continue;
+      }
+      const uint64_t peak_ns = max_latency_ns_[i].load(std::memory_order_relaxed);
+      const auto type = static_cast<PlasmaClientRequestType>(i);
+      gauge.Record(static_cast<double>(peak_ns) / kNanosPerMsDouble,
+                   {{"RequestType", PlasmaClientRequestTypeName(type)}});
+    }
+  }
+
+  void RecordPeriodicMaxLatency() {
+    RecordPeriodicMaxLatency(request_max_latency_ms_gauge_);
+  }
+
+  void ResetForTest() {
+    for (size_t i = 0; i < static_cast<size_t>(PlasmaClientRequestType::kCount); ++i) {
+      observed_[i].store(false, std::memory_order_relaxed);
+      max_latency_ns_[i].store(0, std::memory_order_relaxed);
+    }
+  }
+
+ private:
+  PlasmaClientLatencyMetrics() { ResetForTest(); }
+
+  ray::stats::Histogram request_latency_ms_hist_{
+      ray::GetPlasmaClientRequestLatencyMsHistogramMetric()};
+  ray::stats::Gauge request_max_latency_ms_gauge_{
+      ray::GetPlasmaClientRequestMaxLatencyMsGaugeMetric()};
+  std::array<std::atomic<uint64_t>, static_cast<size_t>(PlasmaClientRequestType::kCount)>
+      max_latency_ns_;
+  std::array<std::atomic<bool>, static_cast<size_t>(PlasmaClientRequestType::kCount)>
+      observed_;
+  mutable std::mutex publish_mutex_;
+};
+
+// Records end-to-end client request-to-response latency tagged by RequestType
+// when plasma_physical_trim_enabled is active (zero clock overhead when off).
+class ScopedPlasmaClientRequestTimer {
+ public:
+  explicit ScopedPlasmaClientRequestTimer(PlasmaClientRequestType type)
+      : type_(type), enabled_(RayConfig::instance().plasma_physical_trim_enabled()) {
+    if (enabled_) {
+      start_ = std::chrono::steady_clock::now();
+    }
+  }
+
+  ~ScopedPlasmaClientRequestTimer() {
+    if (!enabled_) {
+      return;
+    }
+    const auto end = std::chrono::steady_clock::now();
+    const double latency_ms =
+        std::chrono::duration<double, std::milli>(end - start_).count();
+    PlasmaClientLatencyMetrics::Instance().Record(type_, latency_ms);
+  }
+
+  ScopedPlasmaClientRequestTimer(const ScopedPlasmaClientRequestTimer &) = delete;
+  ScopedPlasmaClientRequestTimer &operator=(const ScopedPlasmaClientRequestTimer &) =
+      delete;
+
+ private:
+  PlasmaClientRequestType type_;
+  bool enabled_;
+  std::chrono::steady_clock::time_point start_;
+};
+
+}  // namespace
 
 /// A Buffer class that automatically releases the backing plasma object
 /// when it goes out of scope. This is returned by Get.
@@ -222,6 +381,7 @@ Status PlasmaClient::CreateAndSpillIfNeeded(const ObjectID &object_id,
                                             std::shared_ptr<Buffer> *data,
                                             plasma::flatbuf::ObjectSource source,
                                             int device_num) {
+  ScopedPlasmaClientRequestTimer latency_timer(PlasmaClientRequestType::kCreate);
   uint64_t retry_with_request_id = 0;
   Status status;
   {
@@ -273,6 +433,7 @@ Status PlasmaClient::TryCreateImmediately(const ObjectID &object_id,
                                           std::shared_ptr<Buffer> *data,
                                           plasma::flatbuf::ObjectSource source,
                                           int device_num) {
+  ScopedPlasmaClientRequestTimer latency_timer(PlasmaClientRequestType::kCreateImmediate);
   std::lock_guard<std::recursive_mutex> guard(client_mutex_);
 
   RAY_LOG(DEBUG) << "called plasma_create on conn " << store_conn_ << " with size "
@@ -344,6 +505,7 @@ Status PlasmaClient::GetBuffers(const ObjectID *object_ids,
 
   // If we get here, then the objects aren't all currently in use by this
   // client, so we need to send a request to the plasma store.
+  ScopedPlasmaClientRequestTimer latency_timer(PlasmaClientRequestType::kGet);
   for (int64_t i = 0; i < num_objects; i++) {
     RAY_LOG(DEBUG) << "Sending get request " << object_ids[i];
   }
@@ -518,8 +680,9 @@ Status PlasmaClient::Release(const ObjectID &object_id) {
     bool may_unmap = object_entry->second->object.fallback_allocated;
     // Tell the store that the client no longer needs the object.
     RAY_RETURN_NOT_OK(MarkObjectUnused(object_id));
-    RAY_RETURN_NOT_OK(SendReleaseRequest(store_conn_, object_id, may_unmap));
     if (may_unmap) {
+      ScopedPlasmaClientRequestTimer latency_timer(PlasmaClientRequestType::kRelease);
+      RAY_RETURN_NOT_OK(SendReleaseRequest(store_conn_, object_id, may_unmap));
       // Now, since the object release may unmap the mmap, we wait for a reply.
       std::vector<uint8_t> buffer;
       RAY_RETURN_NOT_OK(
@@ -538,6 +701,8 @@ Status PlasmaClient::Release(const ObjectID &object_id) {
           mmap_table_.erase(mmap_entry);
         }
       }
+    } else {
+      RAY_RETURN_NOT_OK(SendReleaseRequest(store_conn_, object_id, may_unmap));
     }
     auto iter = deletion_cache_.find(object_id);
     if (iter != deletion_cache_.end()) {
@@ -558,6 +723,7 @@ Status PlasmaClient::Contains(const ObjectID &object_id, bool *has_object) {
   } else {
     // If we don't already have a reference to the object, check with the store
     // to see if we have the object.
+    ScopedPlasmaClientRequestTimer latency_timer(PlasmaClientRequestType::kContains);
     RAY_RETURN_NOT_OK(SendContainsRequest(store_conn_, object_id));
     std::vector<uint8_t> buffer;
     RAY_RETURN_NOT_OK(
@@ -587,12 +753,15 @@ Status PlasmaClient::Seal(const ObjectID &object_id) {
   object_entry->second->is_sealed = true;
   // Send the seal request to Plasma. This is the normal Seal path, used for
   // immutable objects and the initial Create call for mutable objects.
-  RAY_RETURN_NOT_OK(SendSealRequest(store_conn_, object_id));
-  std::vector<uint8_t> buffer;
-  RAY_RETURN_NOT_OK(PlasmaReceive(store_conn_, MessageType::PlasmaSealReply, &buffer));
-  ObjectID sealed_id;
-  RAY_RETURN_NOT_OK(ReadSealReply(buffer.data(), buffer.size(), &sealed_id));
-  RAY_CHECK_EQ(sealed_id, object_id);
+  {
+    ScopedPlasmaClientRequestTimer latency_timer(PlasmaClientRequestType::kSeal);
+    RAY_RETURN_NOT_OK(SendSealRequest(store_conn_, object_id));
+    std::vector<uint8_t> buffer;
+    RAY_RETURN_NOT_OK(PlasmaReceive(store_conn_, MessageType::PlasmaSealReply, &buffer));
+    ObjectID sealed_id;
+    RAY_RETURN_NOT_OK(ReadSealReply(buffer.data(), buffer.size(), &sealed_id));
+    RAY_CHECK_EQ(sealed_id, object_id);
+  }
   // We call PlasmaClient::Release to decrement the number of instances of this
   // object
   // that are currently being used by this client. The corresponding increment
@@ -619,6 +788,7 @@ Status PlasmaClient::Abort(const ObjectID &object_id) {
   }
 
   // Send the abort request.
+  ScopedPlasmaClientRequestTimer latency_timer(PlasmaClientRequestType::kAbort);
   RAY_RETURN_NOT_OK(SendAbortRequest(store_conn_, object_id));
   // Decrease the reference count to zero, then remove the object.
   object_entry->second->count--;
@@ -644,6 +814,7 @@ Status PlasmaClient::Delete(const std::vector<ObjectID> &object_ids) {
     }
   }
   if (not_in_use_ids.size() > 0) {
+    ScopedPlasmaClientRequestTimer latency_timer(PlasmaClientRequestType::kDelete);
     RAY_RETURN_NOT_OK(SendDeleteRequest(store_conn_, not_in_use_ids));
     std::vector<uint8_t> buffer;
     RAY_RETURN_NOT_OK(
@@ -706,6 +877,35 @@ StatusOr<std::string> PlasmaClient::GetMemoryUsage() {
     return response_status;
   }
   return debug_string;
+}
+
+void PlasmaClient::RecordMetrics() const { RecordLatencyMetrics(); }
+
+void PlasmaClient::RecordLatencyMetrics() {
+  if (!RayConfig::instance().plasma_physical_trim_enabled()) {
+    return;
+  }
+  PlasmaClientLatencyMetrics::Instance().RecordPeriodicMaxLatency();
+}
+
+void PlasmaClient::RecordLatencySampleForTest(const std::string &request_type,
+                                              double latency_ms) {
+  PlasmaClientRequestType parsed;
+  if (ParsePlasmaClientRequestTypeName(request_type, &parsed)) {
+    PlasmaClientLatencyMetrics::Instance().Record(parsed, latency_ms);
+  }
+}
+
+void PlasmaClient::RecordLatencyMetricsToGaugeForTest(
+    ray::observability::MetricInterface &max_latency_gauge) {
+  if (!RayConfig::instance().plasma_physical_trim_enabled()) {
+    return;
+  }
+  PlasmaClientLatencyMetrics::Instance().RecordPeriodicMaxLatency(max_latency_gauge);
+}
+
+void PlasmaClient::ResetLatencyMetricsForTest() {
+  PlasmaClientLatencyMetrics::Instance().ResetForTest();
 }
 
 }  // namespace plasma

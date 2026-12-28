@@ -1074,6 +1074,7 @@ py_test_module_list(
 py_test_module_list(
     size = "medium",
     files = [
+        "test_plasma_physical_trim.py",
         "test_plasma_unlimited.py",
         "test_threaded_actor.py",
     ],

@@ -41,16 +41,21 @@ ObjectLifecycleManager::ObjectLifecycleManager(
 std::pair<const LocalObject *, flatbuf::PlasmaError> ObjectLifecycleManager::CreateObject(
     const ray::ObjectInfo &object_info,
     plasma::flatbuf::ObjectSource source,
-    bool fallback_allocator) {
+    bool fallback_allocator,
+    bool *observed_primary_oom) {
+  if (observed_primary_oom != nullptr) {
+    *observed_primary_oom = false;
+  }
   RAY_LOG(DEBUG) << "attempting to create object " << object_info.object_id << " size "
                  << object_info.data_size;
   if (object_store_->GetObject(object_info.object_id) != nullptr) {
     return {nullptr, PlasmaError::ObjectExists};
   }
-  auto entry = CreateObjectInternal(object_info, source, fallback_allocator);
+  auto [entry, error] = CreateObjectInternal(
+      object_info, source, fallback_allocator, observed_primary_oom);
 
   if (entry == nullptr) {
-    return {nullptr, PlasmaError::OutOfMemory};
+    return {nullptr, error};
   }
   eviction_policy_->ObjectCreated(object_info.object_id);
   stats_collector_->OnObjectCreated(*entry);
@@ -178,10 +183,11 @@ std::string ObjectLifecycleManager::EvictionPolicyDebugString() const {
   return eviction_policy_->DebugString();
 }
 
-const LocalObject *ObjectLifecycleManager::CreateObjectInternal(
-    const ray::ObjectInfo &object_info,
-    plasma::flatbuf::ObjectSource source,
-    bool allow_fallback_allocation) {
+std::pair<const LocalObject *, flatbuf::PlasmaError>
+ObjectLifecycleManager::CreateObjectInternal(const ray::ObjectInfo &object_info,
+                                             plasma::flatbuf::ObjectSource source,
+                                             bool allow_fallback_allocation,
+                                             bool *observed_primary_oom) {
   // Try to evict objects until there is enough space.
   // NOTE(ekl) if we can't achieve this after a number of retries, it's
   // because memory fragmentation in dlmalloc prevents us from allocating
@@ -190,7 +196,22 @@ const LocalObject *ObjectLifecycleManager::CreateObjectInternal(
     auto result =
         object_store_->CreateObject(object_info, source, /*fallback_allocate*/ false);
     if (result != nullptr) {
-      return result;
+      return {result, PlasmaError::OK};
+    }
+    // Backing admission failures must fail immediately without eviction retries,
+    // GC/spilling, or fallback allocation, so the failure is never hidden.
+    const BackingAdmissionError admission_err =
+        object_store_->LastPrimaryAllocationError();
+    if (admission_err == BackingAdmissionError::kBackingStoreFull) {
+      return {nullptr, PlasmaError::BackingStoreFull};
+    }
+    if (admission_err == BackingAdmissionError::kBackingStoreError) {
+      return {nullptr, PlasmaError::BackingStoreError};
+    }
+    // Primary allocation failed due to logical OOM / fragmentation. Record this
+    // even if a subsequent eviction retry or fallback allocation succeeds.
+    if (observed_primary_oom != nullptr) {
+      *observed_primary_oom = true;
     }
     // Tell the eviction policy how much space we need to create this object.
     std::vector<ObjectID> objects_to_evict;
@@ -207,7 +228,7 @@ const LocalObject *ObjectLifecycleManager::CreateObjectInternal(
 
   if (!allow_fallback_allocation) {
     RAY_LOG(DEBUG) << "Fallback allocation not enabled for this request.";
-    return nullptr;
+    return {nullptr, PlasmaError::OutOfMemory};
   }
 
   RAY_LOG(INFO)
@@ -219,8 +240,9 @@ const LocalObject *ObjectLifecycleManager::CreateObjectInternal(
 
   if (result == nullptr) {
     RAY_LOG(ERROR) << "Plasma fallback allocator failed, likely out of disk space.";
+    return {nullptr, PlasmaError::OutOfMemory};
   }
-  return result;
+  return {result, PlasmaError::OK};
 }
 
 void ObjectLifecycleManager::EvictObjects(const std::vector<ObjectID> &object_ids) {
