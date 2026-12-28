@@ -507,15 +507,21 @@ TEST(PlasmaPhysicalTrimStoreTest, DeviceSelectionErrorNotOomPressure) {
   ray::FileSystemMonitor monitor({"/"}, 1);
   const std::string sock = MakeUniqueSocketPath();
 
-  PlasmaStore store(io_context,
-                    allocator,
-                    monitor,
-                    sock,
-                    /*delay_on_oom_ms=*/10,
-                    []() { return false; },
-                    []() {},
-                    [](const ray::ObjectInfo &) {},
-                    [](const ray::ObjectID &) {});
+  int spill_calls = 0;
+  int full_cb_calls = 0;
+  PlasmaStore store(
+      io_context,
+      allocator,
+      monitor,
+      sock,
+      /*delay_on_oom_ms=*/10,
+      [&]() {
+        ++spill_calls;
+        return false;
+      },
+      [&]() { ++full_cb_calls; },
+      [](const ray::ObjectInfo &) {},
+      [](const ray::ObjectID &) {});
   store.Start();
 
   ray::local_stream_socket dummy_sock(io_context);
@@ -535,6 +541,27 @@ TEST(PlasmaPhysicalTrimStoreTest, DeviceSelectionErrorNotOomPressure) {
     EXPECT_EQ(err, PlasmaError::OutOfMemory);
     // Device-selection error must NOT enter SUSPENDED_OOM!
     EXPECT_EQ(store.physical_page_trimmer_.state(), PhysicalTrimmerState::kIdle);
+  }
+
+  // Also test the full ProcessClientMessage (ordinary queued Create) path:
+  // non-zero device_num must be rejected BEFORE CreateRequestQueue so it does
+  // not trigger GC/spilling, pending create timers, or SUSPENDED_OOM.
+  const auto queued_gpu_req = BuildCreateRequestBytes(
+      ray::ObjectID::FromRandom(), 4096, /*device_num=*/1, /*try_immediately=*/false);
+  EXPECT_TRUE(
+      store
+          .ProcessClientMessage(
+              client, flatbuf::MessageType::PlasmaCreateRequest, queued_gpu_req)
+          .ok());
+  {
+    absl::MutexLock lock(&store.mutex_);
+    EXPECT_EQ(store.physical_page_trimmer_.state(), PhysicalTrimmerState::kIdle);
+    EXPECT_FALSE(store.HasPendingPrimaryCreate());
+    EXPECT_EQ(store.create_timer_, nullptr);
+    EXPECT_EQ(spill_calls, 0);
+    EXPECT_EQ(full_cb_calls, 0);
+    EXPECT_EQ(allocator.primary_alloc_calls, 0);
+    EXPECT_EQ(allocator.fallback_alloc_calls, 0);
   }
 
   store.Stop();

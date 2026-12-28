@@ -19,6 +19,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 
 #include "ray/util/compat.h"
 
@@ -150,9 +151,13 @@ struct PrimaryArenaInfo {
   }
 };
 
+/// Low-cardinality string label for an errno value used in physical trim metrics.
+std::string PhysicalTrimErrnoLabel(int err);
+
 /// Cumulative telemetry for backing admission (`fallocate(FALLOC_FL_KEEP_SIZE)`).
 struct BackingAdmissionMetrics {
   uint64_t calls_total = 0;
+  uint64_t ok_calls_total = 0;
   uint64_t bytes_total = 0;
   uint64_t eintr_retries_total = 0;
   uint64_t repeated_prepares_total = 0;
@@ -160,6 +165,7 @@ struct BackingAdmissionMetrics {
   uint64_t total_duration_ns = 0;
   uint64_t max_duration_ns = 0;
   int last_errno = 0;
+  std::unordered_map<int, uint64_t> errors_by_errno;
 };
 
 }  // namespace plasma

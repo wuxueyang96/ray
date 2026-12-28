@@ -143,6 +143,7 @@ TrimScheduleDirective PhysicalPageTrimmer::OnPrimaryAllocationPressure() {
   oom_resume_pending_ = false;
   foreground_defer_active_ = false;
   retry_backoff_active_ = false;
+  post_foreground_backoff_active_ = false;
   return TrimScheduleDirective{TrimScheduleAction::kCancel, 0};
 }
 
@@ -187,6 +188,7 @@ TrimScheduleDirective PhysicalPageTrimmer::OnOomResumeCallback() {
   low_ratio_since_ns_.reset();
   foreground_defer_active_ = false;
   retry_backoff_active_ = false;
+  post_foreground_backoff_active_ = false;
   return TrimScheduleDirective{TrimScheduleAction::kSchedule, config_.check_interval_ms};
 }
 
@@ -197,9 +199,12 @@ TrimScheduleDirective PhysicalPageTrimmer::OnForegroundRequest() {
   if (config_.foreground_max_defer_ms == 0) {
     return TrimScheduleDirective{TrimScheduleAction::kKeep, 0};
   }
-  // Preserve existing retry backoff (`check_interval_ms`) and do not extend an
-  // already active fixed foreground eligibility deadline.
-  if (retry_backoff_active_ || foreground_defer_active_) {
+  // Preserve existing controller-interval backoff (`check_interval_ms`, both from
+  // EAGAIN retry backoff and from the mandatory cooldown after a foreground-
+  // deferred quantum) and do not extend an already active fixed foreground
+  // eligibility deadline.
+  if (retry_backoff_active_ || post_foreground_backoff_active_ ||
+      foreground_defer_active_) {
     return TrimScheduleDirective{TrimScheduleAction::kKeep, 0};
   }
 
@@ -238,6 +243,7 @@ TrimScheduleDirective PhysicalPageTrimmer::OnTimerCallback() {
   const bool triggered_by_foreground_defer = foreground_defer_active_;
   foreground_defer_active_ = false;
   retry_backoff_active_ = false;
+  post_foreground_backoff_active_ = false;
 
   if (state_ == PhysicalTrimmerState::kNoProgress) {
     // Perform zero page scans while free_generation is unchanged.
@@ -324,10 +330,12 @@ TrimScheduleDirective PhysicalPageTrimmer::OnTimerCallback() {
   TrimScheduleDirective next = RunTrimQuantum(sample);
   // Per REP: when a foreground-deferred eligibility check actually runs a
   // quantum and trimming continues, the next ordinary continuation waits at
-  // least one controller-check interval.
+  // least one controller-check interval, and subsequent foreground requests
+  // preserve that check-interval wait instead of shortening it.
   if (triggered_by_foreground_defer && state_ == PhysicalTrimmerState::kTrimming &&
       next.action == TrimScheduleAction::kSchedule) {
     next.delay_ms = std::max(next.delay_ms, config_.check_interval_ms);
+    post_foreground_backoff_active_ = true;
   }
   return next;
 }
@@ -435,7 +443,7 @@ TrimScheduleDirective PhysicalPageTrimmer::RunTrimQuantum(
       telemetry_.last_remove_errno = res.err;
       ++telemetry_.remove_errors_by_errno[res.err];
       remove_calls_count_.Record(
-          1.0, {{"Outcome", "ERROR"}, {"Errno", ErrnoLabel(res.err)}});
+          1.0, {{"Outcome", "ERROR"}, {"Errno", PhysicalTrimErrnoLabel(res.err)}});
       break;
     }
 
@@ -533,12 +541,6 @@ TrimScheduleDirective PhysicalPageTrimmer::RunTrimQuantum(
   return TrimScheduleDirective{TrimScheduleAction::kSchedule, config_.min_yield_ms};
 }
 
-void PhysicalPageTrimmer::RecordCreateLatencyMs(double latency_ms) {
-  if (latency_ms >= 0.0) {
-    create_latency_ms_hist_.Record(latency_ms);
-  }
-}
-
 PhysicalTrimTelemetry PhysicalPageTrimmer::GetTelemetry() const {
   PhysicalTrimTelemetry copy = telemetry_;
   copy.state = state_;
@@ -608,51 +610,6 @@ void PhysicalPageTrimmer::RecordMetrics() const {
   duration_max_ms_gauge_.Record(
       static_cast<double>(snap.admission_metrics.max_duration_ns) / kNanosPerMsDouble,
       {{"Op", "AdmissionFallocate"}});
-
-  if (snap.admission_metrics.bytes_total > self->last_recorded_admission_bytes_) {
-    admission_bytes_sum_.Record(static_cast<double>(
-        snap.admission_metrics.bytes_total - self->last_recorded_admission_bytes_));
-    self->last_recorded_admission_bytes_ = snap.admission_metrics.bytes_total;
-  }
-  if (snap.admission_metrics.calls_total > self->last_recorded_admission_calls_) {
-    const uint64_t delta_calls =
-        snap.admission_metrics.calls_total - self->last_recorded_admission_calls_;
-    const uint64_t delta_failures =
-        snap.admission_metrics.failures_total - self->last_recorded_admission_failures_;
-    const uint64_t delta_ok =
-        delta_calls > delta_failures ? delta_calls - delta_failures : 0;
-    if (delta_ok > 0) {
-      admission_calls_count_.Record(static_cast<double>(delta_ok),
-                                    {{"Outcome", "OK"}, {"Errno", "0"}});
-    }
-    if (delta_failures > 0) {
-      admission_calls_count_.Record(
-          static_cast<double>(delta_failures),
-          {{"Outcome", "ERROR"},
-           {"Errno", ErrnoLabel(snap.admission_metrics.last_errno)}});
-    }
-    if (snap.admission_metrics.total_duration_ns >
-        self->last_recorded_admission_duration_ns_) {
-      const double avg_call_ms =
-          static_cast<double>(snap.admission_metrics.total_duration_ns -
-                              self->last_recorded_admission_duration_ns_) /
-          static_cast<double>(delta_calls) / kNanosPerMsDouble;
-      admission_duration_ms_hist_.Record(avg_call_ms);
-      self->last_recorded_admission_duration_ns_ =
-          snap.admission_metrics.total_duration_ns;
-    }
-    self->last_recorded_admission_calls_ = snap.admission_metrics.calls_total;
-    self->last_recorded_admission_failures_ = snap.admission_metrics.failures_total;
-  }
-  if (snap.admission_metrics.repeated_prepares_total >
-      self->last_recorded_admission_repeated_) {
-    admission_calls_count_.Record(
-        static_cast<double>(snap.admission_metrics.repeated_prepares_total -
-                            self->last_recorded_admission_repeated_),
-        {{"Outcome", "REPEATED_PREPARE"}, {"Errno", "0"}});
-    self->last_recorded_admission_repeated_ =
-        snap.admission_metrics.repeated_prepares_total;
-  }
 }
 
 void PhysicalPageTrimmer::GetDebugDump(std::stringstream &buffer) const {
@@ -687,39 +644,11 @@ void PhysicalPageTrimmer::GetDebugDump(std::stringstream &buffer) const {
          << ", eagain=" << snap.remove_eagain_total
          << ", permanent_errors=" << snap.remove_permanent_errors_total << "\n";
   buffer << "- admission: calls=" << snap.admission_metrics.calls_total
+         << ", ok_calls=" << snap.admission_metrics.ok_calls_total
          << ", bytes=" << snap.admission_metrics.bytes_total
          << ", repeated_prepares=" << snap.admission_metrics.repeated_prepares_total
          << ", eintr_retries=" << snap.admission_metrics.eintr_retries_total
          << ", failures=" << snap.admission_metrics.failures_total << "\n";
-}
-
-std::string PhysicalPageTrimmer::ErrnoLabel(int err) {
-  switch (err) {
-  case 0:
-    return "0";
-  case EAGAIN:
-    return "EAGAIN";
-  case EINTR:
-    return "EINTR";
-  case ENOSPC:
-    return "ENOSPC";
-  case EDQUOT:
-    return "EDQUOT";
-  case ENOMEM:
-    return "ENOMEM";
-  case EINVAL:
-    return "EINVAL";
-  case EBADF:
-    return "EBADF";
-  case EFBIG:
-    return "EFBIG";
-  case EOPNOTSUPP:
-    return "EOPNOTSUPP";
-  case ENOSYS:
-    return "ENOSYS";
-  default:
-    return "OTHER";
-  }
 }
 
 }  // namespace plasma

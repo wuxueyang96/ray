@@ -442,6 +442,8 @@ bool PlasmaAllocator::BeforeAllocateWriteHook(void *chunk_begin,
 
     if (has_committed_page) {
       ++admission_metrics_.repeated_prepares_total;
+      admission_calls_count_.Record(1.0,
+                                    {{"Outcome", "REPEATED_PREPARE"}, {"Errno", "0"}});
     }
   }
 
@@ -535,6 +537,8 @@ bool PlasmaAllocator::ReservePageRange(size_t begin_page,
   const int64_t length =
       static_cast<int64_t>((end_page - begin_page) * primary_arena_.page_size);
 
+  constexpr double kNanosPerMsDouble = 1000000.0;
+
   // Synchronous whole-envelope admission loop: EINTR retries indefinitely with
   // no configured cap on attempts or time.
   for (;;) {
@@ -549,19 +553,28 @@ bool PlasmaAllocator::ReservePageRange(size_t begin_page,
     admission_metrics_.total_duration_ns += dur_ns;
     admission_metrics_.max_duration_ns =
         std::max(admission_metrics_.max_duration_ns, dur_ns);
+    admission_duration_ms_hist_.Record(static_cast<double>(dur_ns) / kNanosPerMsDouble);
 
     if (res.ok()) {
+      ++admission_metrics_.ok_calls_total;
       admission_metrics_.bytes_total += static_cast<uint64_t>(length);
+      admission_calls_count_.Record(1.0, {{"Outcome", "OK"}, {"Errno", "0"}});
+      admission_bytes_sum_.Record(static_cast<double>(length));
       return true;
     }
 
     if (res.err == EINTR) {
       ++admission_metrics_.eintr_retries_total;
+      ++admission_metrics_.errors_by_errno[EINTR];
+      admission_calls_count_.Record(1.0, {{"Outcome", "EINTR"}, {"Errno", "EINTR"}});
       continue;
     }
 
     ++admission_metrics_.failures_total;
     admission_metrics_.last_errno = res.err;
+    ++admission_metrics_.errors_by_errno[res.err];
+    admission_calls_count_.Record(
+        1.0, {{"Outcome", "ERROR"}, {"Errno", PhysicalTrimErrnoLabel(res.err)}});
     last_primary_admission_errno_ = res.err;
     last_primary_admission_error_ = ClassifyAdmissionErrno(res.err);
 

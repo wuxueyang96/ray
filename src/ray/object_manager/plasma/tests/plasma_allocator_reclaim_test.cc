@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -24,6 +25,11 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#ifdef __linux__
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include "gtest/gtest.h"
 #include "ray/common/id.h"
@@ -600,15 +606,28 @@ TEST_F(PlasmaAllocatorReclaimTest,
   EXPECT_TRUE(alloc.IsSparseTrackingActive());
 
   // Even after trimmer is fused off, admission STILL runs and retries EINTR!
-  const uint64_t repeated_before = alloc.GetBackingAdmissionMetrics().repeated_prepares_total;
+  const auto m_before = alloc.GetBackingAdmissionMetrics();
   backing->fallocate_errnos = {EINTR, EINTR, 0};
   auto recovered = alloc.Allocate(64 * 1024);
   ASSERT_TRUE(recovered.has_value());
   EXPECT_EQ(alloc.LastPrimaryAllocationError(), BackingAdmissionError::kOk);
   const auto m = alloc.GetBackingAdmissionMetrics();
-  EXPECT_EQ(m.eintr_retries_total, 2U);
+  // Exact per-outcome accounting: 2 EINTR retries + 1 OK call = 3 total calls,
+  // and EINTR must NOT be counted as OK or as a terminal failure.
+  EXPECT_EQ(m.calls_total, m_before.calls_total + 3U);
+  EXPECT_EQ(m.ok_calls_total, m_before.ok_calls_total + 1U);
+  EXPECT_EQ(m.eintr_retries_total, m_before.eintr_retries_total + 2U);
+  EXPECT_EQ(m.failures_total, m_before.failures_total);
+  EXPECT_EQ(m.ok_calls_total + m.eintr_retries_total + m.failures_total, m.calls_total);
+  // Distinct failure errnos are preserved separately instead of collapsing into
+  // only the last errno.
+  EXPECT_EQ(m.errors_by_errno.at(ENOSPC), 1U);
+  EXPECT_EQ(m.errors_by_errno.at(EDQUOT), 1U);
+  EXPECT_EQ(m.errors_by_errno.at(ENOMEM), 1U);
+  EXPECT_EQ(m.errors_by_errno.at(EOPNOTSUPP), 1U);
+  EXPECT_EQ(m.errors_by_errno.at(EINTR), 2U);
   // Mixed COMMITTED + NEEDS_RECOMMIT envelope counted as a repeated prepare.
-  EXPECT_EQ(m.repeated_prepares_total, repeated_before + 1U);
+  EXPECT_EQ(m.repeated_prepares_total, m_before.repeated_prepares_total + 1U);
   VerifyReferenceOracle(alloc);
 
   alloc.Free(std::move(*recovered));
@@ -715,6 +734,88 @@ TEST_F(PlasmaAllocatorReclaimTest, LinuxRealTmpfsReclaimsAndPreservesLiveChecksu
     VerifyReferenceOracle(alloc);
   }
   cleanup_shm();
+}
+
+TEST_F(PlasmaAllocatorReclaimTest,
+       LinuxRealConstrainedTmpfsStartupFailsClosedWithoutSigbus) {
+  const char *env_dir = std::getenv("RAY_PLASMA_TEST_SMALL_TMPFS_DIR");
+  if (env_dir == nullptr || std::string(env_dir).empty() ||
+      !std::filesystem::is_directory(env_dir)) {
+    GTEST_SKIP() << "Set RAY_PLASMA_TEST_SMALL_TMPFS_DIR to a size-capped tmpfs "
+                    "directory to run real constrained-tmpfs startup bootstrap test.";
+  }
+
+  auto os_backing = GetDefaultPhysicalBackingSystem();
+  std::string probe_reason;
+  if (!os_backing->ProbeCapabilities(env_dir, os_backing->GetPageSize(), &probe_reason)) {
+    GTEST_SKIP() << "Real tmpfs capability probe unsupported in " << env_dir << ": "
+                 << probe_reason;
+  }
+
+  // Leave only 1 page (4 KiB) free in the size-capped tmpfs so:
+  // - the 1-page preflight ProbeCapabilities() succeeds (and immediately releases
+  //   its unlinked 1-page file),
+  // - then sparse bootstrap needs >= 2 pages for init_top (leading segment/top
+  //   header + trailing TOP_FOOT), so fallocate(FALLOC_FL_KEEP_SIZE) hits real
+  //   ENOSPC and fails closed cleanly without ever raising SIGBUS.
+  const std::filesystem::path filler_path =
+      std::filesystem::path(env_dir) /
+      ("plasma_startup_pressure_" + ray::UniqueID::FromRandom().Hex() + ".bin");
+  auto cleanup_filler = [&]() {
+    std::error_code ec;
+    std::filesystem::remove(filler_path, ec);
+  };
+
+  int fd = ::open(filler_path.c_str(), O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0600);
+  ASSERT_GE(fd, 0) << "Failed to create tmpfs filler file: " << std::strerror(errno);
+
+  constexpr int64_t kChunkBytes = 1024 * 1024;
+  std::vector<uint8_t> zeros(static_cast<size_t>(kChunkBytes), 0x5A);
+  int64_t filled_bytes = 0;
+  // Fill in 1 MiB chunks until ENOSPC, then fill 4 KiB pages until ENOSPC.
+  for (;;) {
+    ssize_t w = ::write(fd, zeros.data(), zeros.size());
+    if (w <= 0) {
+      break;
+    }
+    filled_bytes += w;
+  }
+  for (;;) {
+    ssize_t w = ::write(fd, zeros.data(), kPageSize);
+    if (w <= 0) {
+      break;
+    }
+    filled_bytes += w;
+  }
+  ASSERT_GT(filled_bytes, static_cast<int64_t>(kPageSize));
+  // Release exactly 1 page so the 1-page capability probe passes, while the
+  // multi-page sparse bootstrap (init_top leading + trailing TOP_FOOT) hits ENOSPC.
+  ASSERT_EQ(::ftruncate(fd, filled_bytes - static_cast<int64_t>(kPageSize)), 0)
+      << std::strerror(errno);
+  ::close(fd);
+
+  PhysicalPageTrimConfig cfg = MakeEnabledTrimConfig();
+  bool threw_fail_closed = false;
+  std::string err_msg;
+  try {
+    PlasmaAllocator alloc(env_dir,
+                          fallback_dir_,
+                          /*hugepage_enabled=*/false,
+                          16 * kMB,
+                          cfg,
+                          os_backing,
+                          /*abort_on_bootstrap_failure=*/false);
+  } catch (const std::runtime_error &e) {
+    threw_fail_closed = true;
+    err_msg = e.what();
+  }
+  cleanup_filler();
+  internal::ResetDLMallocForTesting();
+
+  EXPECT_TRUE(threw_fail_closed)
+      << "Expected fail-closed sparse bootstrap error (not SIGBUS or silent fallback) "
+         "under real constrained tmpfs capacity exhaustion";
+  EXPECT_NE(err_msg.find("Sparse bootstrap"), std::string::npos) << err_msg;
 }
 #endif
 

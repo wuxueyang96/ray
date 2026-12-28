@@ -498,16 +498,24 @@ Status PlasmaStore::ProcessClientMessage(const std::shared_ptr<Client> &client,
   // Process the different types of requests.
   switch (type) {
   case fb::MessageType::PlasmaCreateRequest: {
-    const auto create_start = std::chrono::steady_clock::now();
     const auto &object_id = GetCreateRequestObjectId(message);
     const auto &request = flatbuffers::GetRoot<fb::PlasmaCreateRequest>(input);
     const size_t object_size = request->data_size() + request->metadata_size();
     const bool is_primary_device = (request->device_num() == 0);
 
-    // Notify trimmer of foreground Create traffic.
-    if (is_primary_device) {
-      ApplyTrimScheduleDirective(physical_page_trimmer_.OnForegroundRequest());
+    // Reject unsupported non-zero device_num before entering CreateRequestQueue
+    // so device-selection errors never trigger OOM retries, GC/spilling, or
+    // trimmer OOM suspension.
+    if (!is_primary_device) {
+      RAY_LOG(ERROR) << "device_num != 0 but CUDA not enabled";
+      PlasmaObject empty_result = {};
+      static_cast<void>(
+          SendCreateReply(client, object_id, empty_result, PlasmaError::OutOfMemory));
+      break;
     }
+
+    // Notify trimmer of foreground Create traffic.
+    ApplyTrimScheduleDirective(physical_page_trimmer_.OnForegroundRequest());
 
     // absl failed analyze mutex safety for lambda
     auto handle_create = [this, client, message](
@@ -535,7 +543,7 @@ Status PlasmaStore::ProcessClientMessage(const std::shared_ptr<Client> &client,
     } else {
       auto req_id =
           create_request_queue_.AddRequest(object_id, client, handle_create, object_size);
-      if (is_primary_device && create_timer_) {
+      if (create_timer_) {
         ApplyTrimScheduleDirective(
             physical_page_trimmer_.OnPrimaryAllocationPressure());
       }
@@ -545,10 +553,6 @@ Status PlasmaStore::ProcessClientMessage(const std::shared_ptr<Client> &client,
       ProcessCreateRequests();
       ReplyToCreateClient(client, object_id, req_id);
     }
-    const auto create_end = std::chrono::steady_clock::now();
-    const double create_ms =
-        std::chrono::duration<double, std::milli>(create_end - create_start).count();
-    physical_page_trimmer_.RecordCreateLatencyMs(create_ms);
   } break;
   case fb::MessageType::PlasmaCreateRetryRequest: {
     auto request = flatbuffers::GetRoot<fb::PlasmaCreateRetryRequest>(input);

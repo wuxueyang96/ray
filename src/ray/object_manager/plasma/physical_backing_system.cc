@@ -296,6 +296,35 @@ PhysicalPageTrimConfig PhysicalPageTrimConfig::FromRayConfig() {
   return out;
 }
 
+std::string PhysicalTrimErrnoLabel(int err) {
+  switch (err) {
+  case 0:
+    return "0";
+  case EAGAIN:
+    return "EAGAIN";
+  case EINTR:
+    return "EINTR";
+  case ENOSPC:
+    return "ENOSPC";
+  case EDQUOT:
+    return "EDQUOT";
+  case ENOMEM:
+    return "ENOMEM";
+  case EINVAL:
+    return "EINVAL";
+  case EBADF:
+    return "EBADF";
+  case EFBIG:
+    return "EFBIG";
+  case EOPNOTSUPP:
+    return "EOPNOTSUPP";
+  case ENOSYS:
+    return "ENOSYS";
+  default:
+    return "OTHER";
+  }
+}
+
 bool ValidatePhysicalPageTrimConfig(const PhysicalPageTrimConfig &config,
                                     size_t page_size,
                                     std::string *reason) {

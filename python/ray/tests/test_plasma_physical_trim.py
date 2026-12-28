@@ -1,5 +1,7 @@
 import hashlib
 import os
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -20,6 +22,82 @@ pytestmark = [
         reason="Plasma physical page reclamation is Linux tmpfs only.",
     )
 ]
+
+
+def _get_dir_available_bytes(path: str) -> int:
+    vfs = os.statvfs(path)
+    return vfs.f_bavail * vfs.f_frsize
+
+
+def _get_dir_total_bytes(path: str) -> int:
+    vfs = os.statvfs(path)
+    return vfs.f_blocks * vfs.f_frsize
+
+
+def _select_reclaim_tmpfs_dir(min_avail_bytes: int) -> str:
+    """Picks a tmpfs directory with at least `min_avail_bytes` free for the E2E
+    reclaim test. Prefers `RAY_PLASMA_TEST_TMPFS_DIR` when explicitly configured,
+    falling back to `/dev/shm` if present with sufficient free space."""
+    override_dir = os.environ.get("RAY_PLASMA_TEST_TMPFS_DIR")
+    if override_dir:
+        if not os.path.isdir(override_dir):
+            pytest.skip(f"RAY_PLASMA_TEST_TMPFS_DIR does not exist: {override_dir}")
+        avail = _get_dir_available_bytes(override_dir)
+        if avail < min_avail_bytes:
+            pytest.skip(
+                f"RAY_PLASMA_TEST_TMPFS_DIR ({override_dir}) has only "
+                f"{avail // MIB} MiB free (< {min_avail_bytes // MIB} MiB required)"
+            )
+        return os.path.abspath(override_dir)
+
+    if not os.path.isdir("/dev/shm"):
+        pytest.skip("/dev/shm is not available")
+    avail = _get_dir_available_bytes("/dev/shm")
+    if avail < min_avail_bytes:
+        pytest.skip(
+            f"/dev/shm has only {avail // MIB} MiB available "
+            f"(< {min_avail_bytes // MIB} MiB required); set "
+            "RAY_PLASMA_TEST_TMPFS_DIR to a larger tmpfs mount"
+        )
+    return "/dev/shm"
+
+
+def _acquire_small_tmpfs_dir(min_bytes: int = 96 * MIB, max_bytes: int = 512 * MIB):
+    """Returns `(path, mounted_here)` for a size-capped tmpfs directory."""
+    small_tmpfs = os.environ.get("RAY_PLASMA_TEST_SMALL_TMPFS_DIR")
+    mounted_here = False
+    if not small_tmpfs:
+        small_tmpfs = tempfile.mkdtemp(prefix="ray_small_tmpfs_")
+        proc = subprocess.run(
+            ["mount", "-t", "tmpfs", "-o", "size=96m", "tmpfs", small_tmpfs],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            os.rmdir(small_tmpfs)
+            pytest.skip(
+                "Requires CAP_SYS_ADMIN or RAY_PLASMA_TEST_SMALL_TMPFS_DIR "
+                f"for constrained tmpfs test: {proc.stderr.strip()}"
+            )
+        mounted_here = True
+
+    total_bytes = _get_dir_total_bytes(small_tmpfs)
+    if total_bytes < min_bytes or total_bytes > max_bytes:
+        if mounted_here:
+            subprocess.run(["umount", small_tmpfs], check=False)
+            os.rmdir(small_tmpfs)
+        pytest.skip(
+            f"RAY_PLASMA_TEST_SMALL_TMPFS_DIR ({small_tmpfs}) size "
+            f"{total_bytes // MIB} MiB must be between "
+            f"{min_bytes // MIB} MiB and {max_bytes // MIB} MiB"
+        )
+    return os.path.abspath(small_tmpfs), mounted_here
+
+
+def _release_small_tmpfs_dir(small_tmpfs: str, mounted_here: bool) -> None:
+    if mounted_here:
+        subprocess.run(["umount", small_tmpfs], check=False)
+        os.rmdir(small_tmpfs)
 
 
 def _find_raylet_primary_plasma_backing_bytes(
@@ -72,14 +150,14 @@ def test_disabled_dlfree_keeps_backing_while_enabled_reclaims_and_reuses():
        of neighboring live objects survive intact, and the removed range can be
        admitted, written, read, and freed again across reuse cycles.
     """
-    if not os.path.isdir("/dev/shm"):
-        pytest.skip("/dev/shm is not available")
+    plasma_dir = _select_reclaim_tmpfs_dir(min_avail_bytes=160 * MIB)
 
     # Control run: trimming disabled (default).
     try:
         ray.init(
             num_cpus=1,
             object_store_memory=128 * MIB,
+            _plasma_directory=plasma_dir,
             _system_config={
                 "plasma_physical_trim_enabled": False,
                 "automatic_object_spilling_enabled": False,
@@ -87,14 +165,16 @@ def test_disabled_dlfree_keeps_backing_while_enabled_reclaims_and_reuses():
         )
         live_ref = ray.put(_make_payload(2 * MIB, seed=1))
         disposable = [ray.put(_make_payload(8 * MIB, seed=10 + i)) for i in range(6)]
-        backing_while_live = _find_raylet_primary_plasma_backing_bytes()
+        backing_while_live = _find_raylet_primary_plasma_backing_bytes(plasma_dir)
         assert backing_while_live >= 48 * MIB
 
         del disposable
         # Trigger local GC and give raylet time to free chunks.
         ray._private.internal_api.global_gc()
         time.sleep(2.0)
-        backing_after_free_disabled = _find_raylet_primary_plasma_backing_bytes()
+        backing_after_free_disabled = _find_raylet_primary_plasma_backing_bytes(
+            plasma_dir
+        )
         # dlfree alone does not punch holes in tmpfs.
         assert backing_after_free_disabled >= backing_while_live - 4 * MIB
         assert len(ray.get(live_ref)) == 2 * MIB
@@ -107,6 +187,7 @@ def test_disabled_dlfree_keeps_backing_while_enabled_reclaims_and_reuses():
         ray.init(
             num_cpus=1,
             object_store_memory=128 * MIB,
+            _plasma_directory=plasma_dir,
             _system_config={
                 "plasma_physical_trim_enabled": True,
                 "plasma_physical_trim_start_ratio": 0.50,
@@ -127,7 +208,7 @@ def test_disabled_dlfree_keeps_backing_while_enabled_reclaims_and_reuses():
         disposable = [ray.put(_make_payload(8 * MIB, seed=300 + i)) for i in range(6)]
         live_b = ray.put(live_b_bytes)
 
-        backing_peak = _find_raylet_primary_plasma_backing_bytes()
+        backing_peak = _find_raylet_primary_plasma_backing_bytes(plasma_dir)
         assert backing_peak >= 48 * MIB
 
         # Release disposable objects; trigger GC so dlmalloc frees them.
@@ -136,7 +217,7 @@ def test_disabled_dlfree_keeps_backing_while_enabled_reclaims_and_reuses():
 
         # Wait for PhysicalPageTrimmer to reclaim tmpfs blocks.
         wait_for_condition(
-            lambda: _find_raylet_primary_plasma_backing_bytes()
+            lambda: _find_raylet_primary_plasma_backing_bytes(plasma_dir)
             < backing_peak - 24 * MIB,
             timeout=20,
             retry_interval_ms=200,
@@ -155,13 +236,13 @@ def test_disabled_dlfree_keeps_backing_while_enabled_reclaims_and_reuses():
         assert _sha256(ray.get(live_a)) == live_a_hash
         assert _sha256(ray.get(live_b)) == live_b_hash
 
-        backing_reused = _find_raylet_primary_plasma_backing_bytes()
+        backing_reused = _find_raylet_primary_plasma_backing_bytes(plasma_dir)
         assert backing_reused >= 32 * MIB
 
         del reused
         ray._private.internal_api.global_gc()
         wait_for_condition(
-            lambda: _find_raylet_primary_plasma_backing_bytes()
+            lambda: _find_raylet_primary_plasma_backing_bytes(plasma_dir)
             < backing_reused - 16 * MIB,
             timeout=20,
             retry_interval_ms=200,
@@ -181,33 +262,8 @@ def test_capacity_exhaustion_returns_object_store_full_instead_of_sigbus():
     object_store_memory is satisfied), or attempts a temporary 96 MiB tmpfs
     mount when running with CAP_SYS_ADMIN; otherwise skips cleanly.
     """
-    small_tmpfs = os.environ.get("RAY_PLASMA_TEST_SMALL_TMPFS_DIR")
-    mounted_here = False
-    if not small_tmpfs:
-        small_tmpfs = tempfile.mkdtemp(prefix="ray_small_tmpfs_")
-        proc = subprocess.run(
-            ["mount", "-t", "tmpfs", "-o", "size=96m", "tmpfs", small_tmpfs],
-            capture_output=True,
-            text=True,
-        )
-        if proc.returncode != 0:
-            os.rmdir(small_tmpfs)
-            pytest.skip(
-                "Requires CAP_SYS_ADMIN or RAY_PLASMA_TEST_SMALL_TMPFS_DIR "
-                f"for small tmpfs capacity exhaustion test: {proc.stderr.strip()}"
-            )
-        mounted_here = True
-
-    vfs = os.statvfs(small_tmpfs)
-    tmpfs_total_bytes = vfs.f_blocks * vfs.f_frsize
-    if tmpfs_total_bytes < 96 * MIB or tmpfs_total_bytes > 512 * MIB:
-        if mounted_here:
-            subprocess.run(["umount", small_tmpfs], check=False)
-            os.rmdir(small_tmpfs)
-        pytest.skip(
-            f"RAY_PLASMA_TEST_SMALL_TMPFS_DIR ({small_tmpfs}) size "
-            f"{tmpfs_total_bytes // MIB} MiB must be between 96 MiB and 512 MiB"
-        )
+    small_tmpfs, mounted_here = _acquire_small_tmpfs_dir()
+    tmpfs_total_bytes = _get_dir_total_bytes(small_tmpfs)
 
     filler_path = os.path.join(small_tmpfs, "external_pressure.bin")
     try:
@@ -264,9 +320,109 @@ def test_capacity_exhaustion_returns_object_store_full_instead_of_sigbus():
         if os.path.exists(filler_path):
             os.remove(filler_path)
         ray.shutdown()
-        if mounted_here:
-            subprocess.run(["umount", small_tmpfs], check=False)
-            os.rmdir(small_tmpfs)
+        _release_small_tmpfs_dir(small_tmpfs, mounted_here)
+
+
+def test_constrained_tmpfs_startup_never_triggers_sigbus():
+    """Linux E2E: when a size-capped tmpfs has almost no free space at startup
+    (only 4 KiB remaining, enough for the 1-page probe or preflight check, far
+    below the 80 MiB object store request), starting Ray with trimming enabled
+    must NEVER crash the raylet with SIGBUS.
+
+    Instead, either preflight disables trimming cleanly or sparse bootstrap
+    fails closed cleanly with an explicit fatal log (not SIGBUS).
+    """
+    small_tmpfs, mounted_here = _acquire_small_tmpfs_dir()
+    filler_path = os.path.join(small_tmpfs, "startup_pressure.bin")
+    session_tmp_dir = tempfile.mkdtemp(prefix="ray_trim_startup_")
+    try:
+        # Exhaust tmpfs down to the page boundary using unbuffered OS writes,
+        # then leave exactly 1 page (4 KiB) free so no buffered write remains
+        # pending when truncating.
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        fd = os.open(filler_path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+        try:
+            filled = 0
+            for chunk_size in (MIB, page_size):
+                chunk = b"\xAA" * chunk_size
+                while True:
+                    try:
+                        written = os.write(fd, chunk)
+                        if written <= 0:
+                            break
+                        filled += written
+                    except OSError:
+                        break
+            assert filled > page_size
+            os.ftruncate(fd, filled - page_size)
+        finally:
+            os.close(fd)
+
+        # Run startup in a dedicated subprocess so we can inspect the raylet
+        # log directly and guarantee all child processes (e.g. GCS) are torn
+        # down cleanly if startup aborts before `_global_node` is assigned.
+        script = f"""
+import ray
+ray.init(
+    num_cpus=1,
+    object_store_memory={80 * MIB},
+    _plasma_directory={small_tmpfs!r},
+    _temp_dir={session_tmp_dir!r},
+    _system_config={{
+        "plasma_physical_trim_enabled": True,
+        "automatic_object_spilling_enabled": False,
+    }},
+)
+ray.shutdown()
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+
+        # Collect raylet logs produced during this startup attempt.
+        raylet_logs = []
+        for root, _, files in os.walk(session_tmp_dir):
+            for name in files:
+                if name in ("raylet.err", "raylet.out"):
+                    with open(
+                        os.path.join(root, name), "r", encoding="utf-8", errors="replace"
+                    ) as log_file:
+                        raylet_logs.append(log_file.read())
+        combined_raylet_log = "\n".join(raylet_logs)
+        assert "SIGBUS" not in combined_raylet_log, combined_raylet_log
+
+        if proc.returncode != 0:
+            # Fail-closed sparse bootstrap abort must be an explicit allocator
+            # abort (never SIGBUS / signal 7).
+            assert proc.returncode not in (
+                -signal.SIGBUS,
+                128 + signal.SIGBUS,
+            ), f"Startup subprocess exited with SIGBUS (code={proc.returncode})"
+            assert (
+                "Aborting PlasmaStore startup after sparse bootstrap failure"
+                in combined_raylet_log
+                and "No space left on device" in combined_raylet_log
+            ), (
+                "Expected fail-closed sparse bootstrap ENOSPC log in raylet logs.\n"
+                f"returncode={proc.returncode}\n"
+                f"raylet_logs:\n{combined_raylet_log}\n"
+                f"stderr:\n{proc.stderr}"
+            )
+    finally:
+        # Ensure no orphaned GCS/reaper processes remain from the failed startup.
+        subprocess.run(
+            [sys.executable, "-m", "ray.scripts.scripts", "stop", "--force"],
+            env={**os.environ, "RAY_TMPDIR": session_tmp_dir},
+            capture_output=True,
+            check=False,
+        )
+        if os.path.exists(filler_path):
+            os.remove(filler_path)
+        shutil.rmtree(session_tmp_dir, ignore_errors=True)
+        _release_small_tmpfs_dir(small_tmpfs, mounted_here)
 
 
 if __name__ == "__main__":

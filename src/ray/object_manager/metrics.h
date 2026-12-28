@@ -307,14 +307,26 @@ inline ray::stats::Histogram GetPlasmaPhysicalTrimAdmissionDurationMsHistogramMe
       /*boundaries=*/{0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 25.0, 100.0});
 }
 
-inline ray::stats::Histogram GetPlasmaStoreCreateLatencyMsHistogramMetric() {
+inline ray::stats::Histogram GetPlasmaClientRequestLatencyMsHistogramMetric() {
   return ray::stats::Histogram(
-      /*name=*/"plasma_store_create_latency_ms",
+      /*name=*/"plasma_client_request_latency_ms",
       /*description=*/
-      "End-to-end PlasmaStore Create request processing latency in milliseconds.",
+      "End-to-end PlasmaClient request latency in milliseconds by RequestType "
+      "{Create, CreateImmediate, Get, Seal, Delete, Abort, Contains, Release}.",
       /*unit=*/"ms",
       /*boundaries=*/
-      {0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 500.0});
+      {0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 500.0},
+      /*tag_keys=*/{"RequestType"});
+}
+
+inline ray::stats::Gauge GetPlasmaClientRequestMaxLatencyMsGaugeMetric() {
+  return ray::stats::Gauge(
+      /*name=*/"plasma_client_request_max_latency_ms",
+      /*description=*/
+      "Maximum observed end-to-end PlasmaClient request latency in milliseconds by "
+      "RequestType.",
+      /*unit=*/"ms",
+      /*tag_keys=*/{"RequestType"});
 }
 
 }  // namespace ray

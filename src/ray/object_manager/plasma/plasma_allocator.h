@@ -24,6 +24,7 @@
 #include <string>
 
 #include "absl/types/optional.h"
+#include "ray/object_manager/metrics.h"
 #include "ray/object_manager/plasma/allocator.h"
 #include "ray/object_manager/plasma/common.h"
 #include "ray/object_manager/plasma/page_state_ledger.h"
@@ -208,6 +209,14 @@ class PlasmaAllocator : public IAllocator {
   BackingAdmissionError last_primary_admission_error_ = BackingAdmissionError::kOk;
   int last_primary_admission_errno_ = 0;
   BackingAdmissionMetrics admission_metrics_;
+
+  // Direct per-syscall admission metrics (exact outcome/errno and per-call duration).
+  mutable ray::stats::Count admission_calls_count_{
+      ray::GetPlasmaPhysicalTrimAdmissionCallsCountMetric()};
+  mutable ray::stats::Sum admission_bytes_sum_{
+      ray::GetPlasmaPhysicalTrimAdmissionBytesSumMetric()};
+  mutable ray::stats::Histogram admission_duration_ms_hist_{
+      ray::GetPlasmaPhysicalTrimAdmissionDurationMsHistogramMetric()};
 };
 
 }  // namespace plasma

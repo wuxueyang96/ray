@@ -461,13 +461,34 @@ TEST(PhysicalPageTrimmerTest, NonExtendingForegroundDeferralAndContinuationBacko
   EXPECT_EQ(trimmer.foreground_defer_deadline_ns(), first_deadline);
 
   // When the deferred eligibility check fires and runs a quantum while trimming
-  // continues, the next ordinary continuation must wait >= check_interval_ms.
+  // continues, the next ordinary continuation must wait >= check_interval_ms,
+  // and an immediate foreground request must preserve that check_interval_ms
+  // cooldown instead of shortening it back to foreground_max_defer_ms (750 ms).
   backing->AdvanceMs(450);
   d = trimmer.OnTimerCallback();
   EXPECT_EQ(trimmer.state(), PhysicalTrimmerState::kTrimming);
   EXPECT_EQ(d.action, TrimScheduleAction::kSchedule);
   EXPECT_GE(d.delay_ms, cfg.check_interval_ms);
   EXPECT_FALSE(trimmer.is_foreground_deferred());
+  EXPECT_TRUE(trimmer.is_check_interval_backoff_active());
+
+  d = trimmer.OnForegroundRequest();
+  EXPECT_EQ(d.action, TrimScheduleAction::kKeep);
+  EXPECT_FALSE(trimmer.is_foreground_deferred());
+  EXPECT_TRUE(trimmer.is_check_interval_backoff_active());
+
+  // After the check_interval_ms cooldown fires and runs an ordinary quantum,
+  // normal foreground deferral works again.
+  backing->AdvanceMs(cfg.check_interval_ms);
+  d = trimmer.OnTimerCallback();
+  EXPECT_EQ(trimmer.state(), PhysicalTrimmerState::kTrimming);
+  EXPECT_EQ(d.action, TrimScheduleAction::kSchedule);
+  EXPECT_EQ(d.delay_ms, cfg.min_yield_ms);
+  EXPECT_FALSE(trimmer.is_check_interval_backoff_active());
+  d = trimmer.OnForegroundRequest();
+  EXPECT_EQ(d.action, TrimScheduleAction::kSchedule);
+  EXPECT_EQ(d.delay_ms, cfg.foreground_max_defer_ms);
+  EXPECT_TRUE(trimmer.is_foreground_deferred());
 }
 
 TEST(PhysicalPageTrimmerTest, RemoveFaultsEintrEagainFinalCandidateAndPermanentFuseOff) {
@@ -683,7 +704,6 @@ TEST(PhysicalPageTrimmerTest, AdvisedVsObservedBytesSeparatedAndMetricsDumpWork)
   EXPECT_EQ(snap.observed_reclaimed_bytes_total, 16U * kPageSize);
 
   // Exercise metrics publication and debug dump formatting.
-  trimmer.RecordCreateLatencyMs(1.25);
   trimmer.RecordMetrics();
   std::stringstream dump;
   trimmer.GetDebugDump(dump);
@@ -691,6 +711,7 @@ TEST(PhysicalPageTrimmerTest, AdvisedVsObservedBytesSeparatedAndMetricsDumpWork)
   EXPECT_NE(text.find("Physical page trimmer:"), std::string::npos);
   EXPECT_NE(text.find("advised_bytes="), std::string::npos);
   EXPECT_NE(text.find("observed_reclaimed_bytes="), std::string::npos);
+  EXPECT_NE(text.find("ok_calls="), std::string::npos);
 }
 
 }  // namespace

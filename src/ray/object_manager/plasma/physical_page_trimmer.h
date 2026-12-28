@@ -144,11 +144,9 @@ class PhysicalPageTrimmer {
   /// Notifies the controller of a foreground Create/Get/Seal request.
   /// While in TRIMMING (and when `foreground_max_defer_ms > 0`), replaces an
   /// ordinary continuation with a fixed non-extending eligibility check after
-  /// `foreground_max_defer_ms`, preserving any existing retry backoff.
+  /// `foreground_max_defer_ms`, preserving any existing controller-interval
+  /// backoff (including EAGAIN retry backoff and post-foreground-quantum backoff).
   TrimScheduleDirective OnForegroundRequest();
-
-  /// Records end-to-end Store Create latency in milliseconds.
-  void RecordCreateLatencyMs(double latency_ms);
 
   /// Publishes current policy inputs, ledger truth, scan progress, reclaim,
   /// and admission metrics to Ray's metrics subsystem.
@@ -163,6 +161,9 @@ class PhysicalPageTrimmer {
   bool is_foreground_deferred() const { return foreground_defer_active_; }
   int64_t foreground_defer_deadline_ns() const { return foreground_defer_deadline_ns_; }
   bool is_retry_backoff_active() const { return retry_backoff_active_; }
+  bool is_check_interval_backoff_active() const {
+    return retry_backoff_active_ || post_foreground_backoff_active_;
+  }
   PhysicalTrimTelemetry GetTelemetry() const;
 
  private:
@@ -177,7 +178,6 @@ class PhysicalPageTrimmer {
   UsageSample SamplePrimaryUsage();
   void FuseOff(const std::string &reason);
   TrimScheduleDirective RunTrimQuantum(const UsageSample &before_sample);
-  static std::string ErrnoLabel(int err);
 
   IAllocator &allocator_;
   std::function<bool()> has_pending_primary_create_;
@@ -205,15 +205,14 @@ class PhysicalPageTrimmer {
   // True while waiting out an EAGAIN retry backoff (`check_interval_ms`).
   bool retry_backoff_active_ = false;
 
+  // True while waiting out the mandatory `check_interval_ms` cooldown after a
+  // foreground-deferred eligibility check ran a quantum and trimming continues.
+  bool post_foreground_backoff_active_ = false;
+
   // Telemetry state.
   PhysicalTrimTelemetry telemetry_;
   uint64_t last_recorded_advised_bytes_ = 0;
   uint64_t last_recorded_reclaimed_bytes_ = 0;
-  uint64_t last_recorded_admission_calls_ = 0;
-  uint64_t last_recorded_admission_bytes_ = 0;
-  uint64_t last_recorded_admission_repeated_ = 0;
-  uint64_t last_recorded_admission_failures_ = 0;
-  uint64_t last_recorded_admission_duration_ns_ = 0;
 
   // Ray stats metrics (low-cardinality labels only).
   mutable ray::stats::Gauge primary_bytes_gauge_{
@@ -240,14 +239,6 @@ class PhysicalPageTrimmer {
       ray::GetPlasmaPhysicalTrimQuantumDurationMsHistogramMetric()};
   mutable ray::stats::Gauge duration_max_ms_gauge_{
       ray::GetPlasmaPhysicalTrimMaxDurationMsGaugeMetric()};
-  mutable ray::stats::Count admission_calls_count_{
-      ray::GetPlasmaPhysicalTrimAdmissionCallsCountMetric()};
-  mutable ray::stats::Sum admission_bytes_sum_{
-      ray::GetPlasmaPhysicalTrimAdmissionBytesSumMetric()};
-  mutable ray::stats::Histogram admission_duration_ms_hist_{
-      ray::GetPlasmaPhysicalTrimAdmissionDurationMsHistogramMetric()};
-  mutable ray::stats::Histogram create_latency_ms_hist_{
-      ray::GetPlasmaStoreCreateLatencyMsHistogramMetric()};
 };
 
 }  // namespace plasma
