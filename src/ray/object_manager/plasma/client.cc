@@ -77,8 +77,22 @@ const char *PlasmaClientRequestTypeName(PlasmaClientRequestType type) {
   return "Unknown";
 }
 
+bool ParsePlasmaClientRequestTypeName(const std::string &name,
+                                      PlasmaClientRequestType *out) {
+  for (size_t i = 0; i < static_cast<size_t>(PlasmaClientRequestType::kCount); ++i) {
+    const auto candidate = static_cast<PlasmaClientRequestType>(i);
+    if (name == PlasmaClientRequestTypeName(candidate)) {
+      *out = candidate;
+      return true;
+    }
+  }
+  return false;
+}
+
 class PlasmaClientLatencyMetrics {
  public:
+  static constexpr double kNanosPerMsDouble = 1000000.0;
+
   static PlasmaClientLatencyMetrics &Instance() {
     static auto *instance = new PlasmaClientLatencyMetrics();
     return *instance;
@@ -92,23 +106,48 @@ class PlasmaClientLatencyMetrics {
     request_latency_ms_hist_.Record(latency_ms, {{"RequestType", tag_value}});
 
     const size_t idx = static_cast<size_t>(type);
-    const uint64_t latency_ns = static_cast<uint64_t>(latency_ms * 1000000.0);
+    const uint64_t latency_ns = static_cast<uint64_t>(latency_ms * kNanosPerMsDouble);
     auto &max_ns = max_latency_ns_[idx];
     uint64_t prev = max_ns.load(std::memory_order_relaxed);
     while (latency_ns > prev &&
            !max_ns.compare_exchange_weak(prev, latency_ns, std::memory_order_relaxed)) {
     }
-    if (latency_ns > prev) {
-      request_max_latency_ms_gauge_.Record(latency_ms, {{"RequestType", tag_value}});
+    observed_[idx].store(true, std::memory_order_release);
+  }
+
+  // Re-emits the current monotonic peak latency per observed RequestType to the
+  // supplied gauge. Called periodically by CoreWorker / ObjectManager so that
+  // OpenTelemetry gauge clearing between export cycles does not drop the series
+  // and concurrent Record() calls can never overwrite a higher peak with a
+  // lower value.
+  void RecordPeriodicMaxLatency(ray::observability::MetricInterface &gauge) const {
+    if (!RayConfig::instance().plasma_physical_trim_enabled()) {
+      return;
+    }
+    for (size_t i = 0; i < static_cast<size_t>(PlasmaClientRequestType::kCount); ++i) {
+      if (!observed_[i].load(std::memory_order_acquire)) {
+        continue;
+      }
+      const uint64_t peak_ns = max_latency_ns_[i].load(std::memory_order_relaxed);
+      const auto type = static_cast<PlasmaClientRequestType>(i);
+      gauge.Record(static_cast<double>(peak_ns) / kNanosPerMsDouble,
+                   {{"RequestType", PlasmaClientRequestTypeName(type)}});
+    }
+  }
+
+  void RecordPeriodicMaxLatency() {
+    RecordPeriodicMaxLatency(request_max_latency_ms_gauge_);
+  }
+
+  void ResetForTest() {
+    for (size_t i = 0; i < static_cast<size_t>(PlasmaClientRequestType::kCount); ++i) {
+      observed_[i].store(false, std::memory_order_relaxed);
+      max_latency_ns_[i].store(0, std::memory_order_relaxed);
     }
   }
 
  private:
-  PlasmaClientLatencyMetrics() {
-    for (auto &v : max_latency_ns_) {
-      v.store(0, std::memory_order_relaxed);
-    }
-  }
+  PlasmaClientLatencyMetrics() { ResetForTest(); }
 
   ray::stats::Histogram request_latency_ms_hist_{
       ray::GetPlasmaClientRequestLatencyMsHistogramMetric()};
@@ -116,6 +155,8 @@ class PlasmaClientLatencyMetrics {
       ray::GetPlasmaClientRequestMaxLatencyMsGaugeMetric()};
   std::array<std::atomic<uint64_t>, static_cast<size_t>(PlasmaClientRequestType::kCount)>
       max_latency_ns_;
+  std::array<std::atomic<bool>, static_cast<size_t>(PlasmaClientRequestType::kCount)>
+      observed_;
 };
 
 // Records end-to-end client request-to-response latency tagged by RequestType
@@ -834,6 +875,29 @@ StatusOr<std::string> PlasmaClient::GetMemoryUsage() {
     return response_status;
   }
   return debug_string;
+}
+
+void PlasmaClient::RecordMetrics() const { RecordLatencyMetrics(); }
+
+void PlasmaClient::RecordLatencyMetrics() {
+  PlasmaClientLatencyMetrics::Instance().RecordPeriodicMaxLatency();
+}
+
+void PlasmaClient::RecordLatencySampleForTest(const std::string &request_type,
+                                              double latency_ms) {
+  PlasmaClientRequestType parsed;
+  if (ParsePlasmaClientRequestTypeName(request_type, &parsed)) {
+    PlasmaClientLatencyMetrics::Instance().Record(parsed, latency_ms);
+  }
+}
+
+void PlasmaClient::RecordLatencyMetricsToGaugeForTest(
+    ray::observability::MetricInterface &max_latency_gauge) {
+  PlasmaClientLatencyMetrics::Instance().RecordPeriodicMaxLatency(max_latency_gauge);
+}
+
+void PlasmaClient::ResetLatencyMetricsForTest() {
+  PlasmaClientLatencyMetrics::Instance().ResetForTest();
 }
 
 }  // namespace plasma

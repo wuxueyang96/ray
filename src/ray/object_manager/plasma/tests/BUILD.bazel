@@ -119,10 +119,12 @@ ray_cc_test(
         "//src/ray/object_manager/plasma:physical_backing_system",
         "//src/ray/object_manager/plasma:physical_page_trimmer",
         "//src/ray/object_manager/plasma:plasma_allocator_interface",
+        "//src/ray/object_manager/plasma:plasma_client",
         "//src/ray/object_manager/plasma:plasma_connection_protocol",
         "//src/ray/object_manager/plasma:plasma_create_request_queue",
         "//src/ray/object_manager/plasma:plasma_generated",
         "//src/ray/object_manager/plasma:plasma_store",
+        "//src/ray/observability:fake_metric",
         "@com_github_google_flatbuffers//:flatbuffers",
     ],
 )

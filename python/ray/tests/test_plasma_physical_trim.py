@@ -325,16 +325,24 @@ def test_capacity_exhaustion_returns_object_store_full_instead_of_sigbus():
 
 def test_constrained_tmpfs_startup_never_triggers_sigbus():
     """Linux E2E: when a size-capped tmpfs has almost no free space at startup
-    (only 4 KiB remaining, enough for the 1-page probe or preflight check, far
-    below the 80 MiB object store request), starting Ray with trimming enabled
-    must NEVER crash the raylet with SIGBUS.
-
-    Instead, either preflight disables trimming cleanly or sparse bootstrap
-    fails closed cleanly with an explicit fatal log (not SIGBUS).
+    (only 4 KiB remaining, enough for the 1-page capability probe, far below
+    the 80 MiB object store request), starting Ray with trimming enabled must
+    fail closed cleanly via sparse bootstrap ENOSPC and NEVER crash the raylet
+    with SIGBUS.
     """
     small_tmpfs, mounted_here = _acquire_small_tmpfs_dir()
     filler_path = os.path.join(small_tmpfs, "startup_pressure.bin")
-    session_tmp_dir = tempfile.mkdtemp(prefix="ray_trim_startup_")
+    # Keep the session temp dir path short so AF_UNIX socket paths stay well
+    # under the 107-byte Linux limit even when TMPDIR is a long workspace path.
+    base_tmp_dir = (
+        os.environ.get("RAY_TMPDIR")
+        if os.environ.get("RAY_TMPDIR")
+        and len(os.environ["RAY_TMPDIR"]) <= 32
+        and os.path.isdir(os.environ["RAY_TMPDIR"])
+        else "/tmp"
+    )
+    session_tmp_dir = tempfile.mkdtemp(prefix="ray_pt_", dir=base_tmp_dir)
+    proc = None
     try:
         # Exhaust tmpfs down to the page boundary using unbuffered OS writes,
         # then leave exactly 1 page (4 KiB) free so no buffered write remains
@@ -358,9 +366,10 @@ def test_constrained_tmpfs_startup_never_triggers_sigbus():
         finally:
             os.close(fd)
 
-        # Run startup in a dedicated subprocess so we can inspect the raylet
-        # log directly and guarantee all child processes (e.g. GCS) are torn
-        # down cleanly if startup aborts before `_global_node` is assigned.
+        # Run startup in a dedicated subprocess placed in its own process group
+        # (start_new_session=True) so cleanup can terminate ONLY this test's
+        # process tree without ever affecting unrelated Ray instances on the
+        # same host.
         script = f"""
 import ray
 ray.init(
@@ -375,12 +384,14 @@ ray.init(
 )
 ray.shutdown()
 """
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             [sys.executable, "-c", script],
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=90,
+            start_new_session=True,
         )
+        stdout, stderr = proc.communicate(timeout=90)
 
         # Collect raylet logs produced during this startup attempt.
         raylet_logs = []
@@ -394,31 +405,43 @@ ray.shutdown()
         combined_raylet_log = "\n".join(raylet_logs)
         assert "SIGBUS" not in combined_raylet_log, combined_raylet_log
 
-        if proc.returncode != 0:
-            # Fail-closed sparse bootstrap abort must be an explicit allocator
-            # abort (never SIGBUS / signal 7).
-            assert proc.returncode not in (
-                -signal.SIGBUS,
-                128 + signal.SIGBUS,
-            ), f"Startup subprocess exited with SIGBUS (code={proc.returncode})"
-            assert (
-                "Aborting PlasmaStore startup after sparse bootstrap failure"
-                in combined_raylet_log
-                and "No space left on device" in combined_raylet_log
-            ), (
-                "Expected fail-closed sparse bootstrap ENOSPC log in raylet logs.\n"
-                f"returncode={proc.returncode}\n"
-                f"raylet_logs:\n{combined_raylet_log}\n"
-                f"stderr:\n{proc.stderr}"
-            )
-    finally:
-        # Ensure no orphaned GCS/reaper processes remain from the failed startup.
-        subprocess.run(
-            [sys.executable, "-m", "ray.scripts.scripts", "stop", "--force"],
-            env={**os.environ, "RAY_TMPDIR": session_tmp_dir},
-            capture_output=True,
-            check=False,
+        # With only 1 page (4 KiB) free in the tmpfs, the 1-page probe passes
+        # and sparse bootstrap MUST fail closed with ENOSPC (never succeed
+        # silently, and never crash with SIGBUS / signal 7).
+        assert proc.returncode != 0, (
+            "Expected constrained tmpfs startup to fail closed, but it succeeded.\n"
+            f"stdout:\n{stdout}\n"
+            f"stderr:\n{stderr}\n"
+            f"raylet_logs:\n{combined_raylet_log}"
         )
+        assert proc.returncode not in (
+            -signal.SIGBUS,
+            128 + signal.SIGBUS,
+        ), f"Startup subprocess exited with SIGBUS (code={proc.returncode})"
+        assert (
+            "Aborting PlasmaStore startup after sparse bootstrap failure"
+            in combined_raylet_log
+            and "No space left on device" in combined_raylet_log
+        ), (
+            "Expected fail-closed sparse bootstrap ENOSPC log in raylet logs.\n"
+            f"returncode={proc.returncode}\n"
+            f"raylet_logs:\n{combined_raylet_log}\n"
+            f"stderr:\n{stderr}"
+        )
+    finally:
+        # Clean up ONLY this test's own subprocess group (never run global
+        # `ray stop`, which scans all Ray processes across the host).
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
         if os.path.exists(filler_path):
             os.remove(filler_path)
         shutil.rmtree(session_tmp_dir, ignore_errors=True)

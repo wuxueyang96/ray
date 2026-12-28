@@ -840,6 +840,9 @@ std::string ObjectManager::DebugString() const {
 void ObjectManager::RecordMetrics() {
   pull_manager_->RecordMetrics();
   push_manager_->RecordMetrics();
+  if (buffer_pool_store_client_ != nullptr) {
+    buffer_pool_store_client_->RecordMetrics();
+  }
   // used_memory_ includes the fallback allocation, so we should add it again here
   // to calculate the exact available memory.
   object_store_available_memory_gauge_.Record(

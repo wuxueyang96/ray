@@ -224,6 +224,8 @@ class CoreWorkerPlasmaStoreProvider {
 
   StatusOr<std::string> GetMemoryUsage();
 
+  void RecordMetrics() const;
+
   std::shared_ptr<plasma::PlasmaClientInterface> &store_client() { return store_client_; }
 
  private:

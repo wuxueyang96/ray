@@ -20,6 +20,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -30,11 +31,13 @@
 #include "ray/common/file_system_monitor.h"
 #include "ray/common/id.h"
 #include "ray/common/ray_config.h"
+#include "ray/object_manager/plasma/client.h"
 #include "ray/object_manager/plasma/create_request_queue.h"
 #include "ray/object_manager/plasma/object_lifecycle_manager.h"
 #include "ray/object_manager/plasma/plasma_generated.h"
 #include "ray/object_manager/plasma/protocol.h"
 #include "ray/object_manager/plasma/store.h"
+#include "ray/observability/fake_metric.h"
 
 namespace plasma {
 namespace {
@@ -676,6 +679,74 @@ TEST(PlasmaPhysicalTrimStoreTest, DisconnectClearsPendingCreatePressure) {
   io_context.poll();
   std::error_code ec;
   std::filesystem::remove(sock, ec);
+}
+
+TEST(PlasmaClientLatencyMetricsTest,
+     PeriodicMaxLatencyReEmitsAcrossExportClearsAndIsMonotonicUnderConcurrency) {
+  const bool prev_enabled = RayConfig::instance().plasma_physical_trim_enabled();
+  RayConfig::instance().initialize(R"({"plasma_physical_trim_enabled": true})");
+  PlasmaClient::ResetLatencyMetricsForTest();
+
+  ray::observability::FakeGauge fake_max_gauge;
+  auto lookup_request_type = [&fake_max_gauge](const std::string &type) -> double {
+    const auto map = fake_max_gauge.GetTagToValue();
+    for (const auto &[tags, val] : map) {
+      auto it = tags.find("RequestType");
+      if (it != tags.end() && it->second == type) {
+        return val;
+      }
+    }
+    return -1.0;
+  };
+
+  // Before any samples are recorded, periodic emission publishes nothing.
+  PlasmaClient::RecordLatencyMetricsToGaugeForTest(fake_max_gauge);
+  EXPECT_TRUE(fake_max_gauge.GetTagToValue().empty());
+
+  // Record a higher sample followed by lower samples, plus concurrent updates
+  // across threads. The published peak must never regress.
+  PlasmaClient::RecordLatencySampleForTest("Create", 12.5);
+  PlasmaClient::RecordLatencySampleForTest("Create", 3.25);
+  PlasmaClient::RecordLatencySampleForTest("Get", 2.0);
+
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 4; ++t) {
+    threads.emplace_back([t]() {
+      for (int i = 0; i < 200; ++i) {
+        PlasmaClient::RecordLatencySampleForTest("Create",
+                                                 static_cast<double>(t * 5 + (i % 10)));
+      }
+    });
+  }
+  PlasmaClient::RecordLatencySampleForTest("Create", 42.75);
+  for (auto &th : threads) {
+    th.join();
+  }
+
+  // First periodic scrape publishes the monotonic peaks.
+  PlasmaClient::RecordLatencyMetricsToGaugeForTest(fake_max_gauge);
+  EXPECT_NEAR(lookup_request_type("Create"), 42.75, 1e-3);
+  EXPECT_NEAR(lookup_request_type("Get"), 2.0, 1e-3);
+  EXPECT_LT(lookup_request_type("Seal"), 0.0);
+
+  // Simulate OpenTelemetry clearing gauge observations after export: the next
+  // periodic tick must re-emit the exact same peaks even with no new requests.
+  fake_max_gauge.Clear();
+  ASSERT_TRUE(fake_max_gauge.GetTagToValue().empty());
+  PlasmaClient::RecordLatencyMetricsToGaugeForTest(fake_max_gauge);
+  EXPECT_NEAR(lookup_request_type("Create"), 42.75, 1e-3);
+  EXPECT_NEAR(lookup_request_type("Get"), 2.0, 1e-3);
+
+  // When trimming is disabled, periodic reporting emits nothing.
+  RayConfig::instance().initialize(R"({"plasma_physical_trim_enabled": false})");
+  fake_max_gauge.Clear();
+  PlasmaClient::RecordLatencyMetricsToGaugeForTest(fake_max_gauge);
+  EXPECT_TRUE(fake_max_gauge.GetTagToValue().empty());
+
+  PlasmaClient::ResetLatencyMetricsForTest();
+  RayConfig::instance().initialize(
+      prev_enabled ? R"({"plasma_physical_trim_enabled": true})"
+                   : R"({"plasma_physical_trim_enabled": false})");
 }
 
 }  // namespace plasma
