@@ -78,6 +78,9 @@ Status CreateRequestQueue::ProcessRequest(bool fallback_allocator,
   if (request->error_ == PlasmaError::OutOfMemory) {
     return Status::ObjectStoreFull("");
   } else {
+    // Non-OOM terminal outcomes (including OK, ObjectExists, BackingStoreFull,
+    // and BackingStoreError) finish immediately without entering GC/spilling/
+    // fallback retry loops.
     return Status::OK();
   }
 }

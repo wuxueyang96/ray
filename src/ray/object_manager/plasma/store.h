@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <deque>
 #include <memory>
 #include <string>
@@ -26,6 +27,7 @@
 
 #include "absl/base/thread_annotations.h"
 #include "absl/synchronization/mutex.h"
+#include "gtest/gtest_prod.h"
 #include "ray/asio/instrumented_io_context.h"
 #include "ray/common/file_system_monitor.h"
 #include "ray/common/ray_config.h"
@@ -38,6 +40,7 @@
 #include "ray/object_manager/plasma/get_request_queue.h"
 #include "ray/object_manager/plasma/object_lifecycle_manager.h"
 #include "ray/object_manager/plasma/object_store.h"
+#include "ray/object_manager/plasma/physical_page_trimmer.h"
 #include "ray/object_manager/plasma/plasma.h"
 #include "ray/object_manager/plasma/plasma_allocator.h"
 #include "ray/object_manager/plasma/protocol.h"
@@ -115,7 +118,24 @@ class PlasmaStore {
     return available;
   }
 
+  /// Returns a snapshot of the physical page trimmer telemetry (for tests and
+  /// diagnostics).
+  PhysicalTrimTelemetry GetPhysicalTrimTelemetry() const ABSL_LOCKS_EXCLUDED(mutex_) {
+    absl::MutexLock lock(&mutex_);
+    return physical_page_trimmer_.GetTelemetry();
+  }
+
  private:
+  /// Applies a scheduling directive from PhysicalPageTrimmer to the Store's
+  /// single deduplicated timer/callback slot.
+  void ApplyTrimScheduleDirective(const TrimScheduleDirective &directive)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
+  /// Cancels any currently pending trim timer / resume callback.
+  void CancelPendingTrimCallback() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
+  /// Returns true if any primary-arena Create request is pending in the queue.
+  bool HasPendingPrimaryCreate() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
   /// Create a new object. The client must do a call to release_object to tell
   /// the store when it is done with the object.
   ///
@@ -135,7 +155,9 @@ class PlasmaStore {
                            plasma::flatbuf::ObjectSource source,
                            const std::shared_ptr<Client> &client,
                            bool fallback_allocator,
-                           PlasmaObject *result) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+                           PlasmaObject *result,
+                           bool *observed_primary_oom = nullptr)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   /// Abort a created but unsealed object. If the client is not the
   /// creator, then the abort will fail.
@@ -231,6 +253,12 @@ class PlasmaStore {
                            const ObjectID &object_id,
                            uint64_t req_id) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
+  FRIEND_TEST(PlasmaPhysicalTrimStoreTest, DeduplicationAndShutdown);
+  FRIEND_TEST(PlasmaPhysicalTrimStoreTest, OomSuspensionFallbackAndSeparateTurnResume);
+  FRIEND_TEST(PlasmaPhysicalTrimStoreTest, DeviceSelectionErrorNotOomPressure);
+  FRIEND_TEST(PlasmaPhysicalTrimStoreTest, NonExtendingForegroundDeferral);
+  FRIEND_TEST(PlasmaPhysicalTrimStoreTest, DisconnectClearsPendingCreatePressure);
+
   void AddToClientObjectIds(const ObjectID &object_id,
                             std::optional<MEMFD_TYPE> fallback_allocated_fd,
                             const std::shared_ptr<ClientInterface> &client)
@@ -250,7 +278,6 @@ class PlasmaStore {
 
   std::string GetDebugDump() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
- private:
   friend class GetRequestQueue;
 
   void ScheduleRecordMetrics() const ABSL_LOCKS_EXCLUDED(mutex_);
@@ -315,6 +342,24 @@ class PlasmaStore {
   bool dumped_on_oom_ ABSL_GUARDED_BY(mutex_) = false;
 
   GetRequestQueue get_request_queue_ ABSL_GUARDED_BY(mutex_);
+
+  /// Synchronous physical page trimmer for the primary Plasma arena.
+  PhysicalPageTrimmer physical_page_trimmer_ ABSL_GUARDED_BY(mutex_);
+
+  /// Single deduplicated timer for scheduled physical trim callbacks.
+  std::shared_ptr<boost::asio::deadline_timer> trim_timer_ ABSL_GUARDED_BY(mutex_);
+
+  /// Monotonic generation token to invalidate stale posted/timer callbacks on
+  /// reschedule or shutdown.
+  uint64_t trim_callback_generation_ ABSL_GUARDED_BY(mutex_) = 0;
+
+  /// Shared lifetime guard preventing dangling `this` dereference in async
+  /// callbacks posted to `io_context_` after Stop() / ~PlasmaStore().
+  std::shared_ptr<std::atomic<bool>> alive_flag_ =
+      std::make_shared<std::atomic<bool>>(true);
+
+  /// True once Stop() has been invoked.
+  bool stopped_ ABSL_GUARDED_BY(mutex_) = false;
 };
 
 }  // namespace plasma

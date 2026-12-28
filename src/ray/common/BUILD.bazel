@@ -131,6 +131,7 @@ ray_cc_library(
     hdrs = ["file_system_monitor.h"],
     visibility = [
         "//src/ray/object_manager/plasma:__pkg__",
+        "//src/ray/object_manager/plasma/tests:__pkg__",
         "//src/ray/util/tests:__pkg__",
     ],
     deps = [

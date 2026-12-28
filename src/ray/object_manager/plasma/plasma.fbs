@@ -83,6 +83,12 @@ enum PlasmaError:int {
   ObjectSealed,
   // Trying to create an object but there isn't enough disk space.
   OutOfDisk,
+  // Primary arena backing admission failed due to tmpfs/quota capacity exhaustion
+  // (ENOSPC / EDQUOT). Surfaces as ObjectStoreFull without eviction/GC/fallback retry.
+  BackingStoreFull,
+  // Primary arena backing admission failed due to a non-capacity backing error
+  // (e.g., ENOMEM or invariant/fd error). Surfaces as UnknownError without retry.
+  BackingStoreError,
 }
 
 // Plasma store messages

@@ -111,7 +111,15 @@ class ObjectLifecycleManager : public IObjectLifecycleManager {
   std::pair<const LocalObject *, flatbuf::PlasmaError> CreateObject(
       const ray::ObjectInfo &object_info,
       plasma::flatbuf::ObjectSource source,
-      bool fallback_allocator) override;
+      bool fallback_allocator,
+      bool *observed_primary_oom);
+
+  std::pair<const LocalObject *, flatbuf::PlasmaError> CreateObject(
+      const ray::ObjectInfo &object_info,
+      plasma::flatbuf::ObjectSource source,
+      bool fallback_allocator) override {
+    return CreateObject(object_info, source, fallback_allocator, nullptr);
+  }
 
   const LocalObject *GetObject(const ObjectID &object_id) const override;
 
@@ -164,9 +172,11 @@ class ObjectLifecycleManager : public IObjectLifecycleManager {
   friend struct GetRequestQueueTest;
   FRIEND_TEST(GetRequestQueueTest, TestAddRequest);
 
-  const LocalObject *CreateObjectInternal(const ray::ObjectInfo &object_info,
-                                          plasma::flatbuf::ObjectSource source,
-                                          bool allow_fallback_allocation);
+  std::pair<const LocalObject *, flatbuf::PlasmaError> CreateObjectInternal(
+      const ray::ObjectInfo &object_info,
+      plasma::flatbuf::ObjectSource source,
+      bool allow_fallback_allocation,
+      bool *observed_primary_oom);
 
   // Evict objects returned by the eviction policy.
   //

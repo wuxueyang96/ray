@@ -69,6 +69,13 @@ class IObjectStore {
   ///   - false if such object doesn't exist.
   ///   - true if deleted.
   virtual bool DeleteObject(const ObjectID &object_id) = 0;
+
+  /// Returns the backing admission error from the most recent primary
+  /// CreateObject() failure, or BackingAdmissionError::kOk if the failure was
+  /// normal logical OOM / fragmentation (or if the last CreateObject succeeded).
+  virtual BackingAdmissionError LastPrimaryAllocationError() const {
+    return BackingAdmissionError::kOk;
+  }
 };
 
 // ObjectStore implements IObjectStore. It uses IAllocator
@@ -86,6 +93,10 @@ class ObjectStore : public IObjectStore {
   const LocalObject *SealObject(const ObjectID &object_id) override;
 
   bool DeleteObject(const ObjectID &object_id) override;
+
+  BackingAdmissionError LastPrimaryAllocationError() const override {
+    return allocator_.LastPrimaryAllocationError();
+  }
 
  private:
   friend struct ObjectStatsCollectorTest;

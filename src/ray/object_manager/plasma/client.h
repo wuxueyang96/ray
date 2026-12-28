@@ -31,6 +31,7 @@
 #include "ray/object_manager/plasma/common.h"
 #include "ray/object_manager/plasma/connection.h"
 #include "ray/object_manager/plasma/shared_memory.h"
+#include "ray/observability/metric_interface.h"
 #include "src/ray/protobuf/common.pb.h"
 
 namespace plasma {
@@ -228,6 +229,11 @@ class PlasmaClientInterface {
   ///
   /// \return the debug string if successful, otherwise return an error status.
   virtual StatusOr<std::string> GetMemoryUsage() = 0;
+
+  /// Periodically re-emit process-wide PlasmaClient gauge metrics (e.g. peak
+  /// end-to-end request latency per RequestType) so gauges remain populated
+  /// across OpenTelemetry export intervals.
+  virtual void RecordMetrics() const {}
 };
 
 class PlasmaClient : public std::enable_shared_from_this<PlasmaClient>,
@@ -282,6 +288,20 @@ class PlasmaClient : public std::enable_shared_from_this<PlasmaClient>,
   void Disconnect() override;
 
   StatusOr<std::string> GetMemoryUsage() override;
+
+  void RecordMetrics() const override;
+
+  /// Process-wide hook that re-emits the current observed peak request
+  /// latencies to the configured max-latency gauge.
+  static void RecordLatencyMetrics();
+
+  /// Test helpers for deterministic verification of client latency gauge
+  /// emission and monotonic peak tracking.
+  static void RecordLatencySampleForTest(const std::string &request_type,
+                                         double latency_ms);
+  static void RecordLatencyMetricsToGaugeForTest(
+      ray::observability::MetricInterface &max_latency_gauge);
+  static void ResetLatencyMetricsForTest();
 
  private:
   bool IsInUse(const ObjectID &object_id);

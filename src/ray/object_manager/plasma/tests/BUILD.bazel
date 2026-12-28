@@ -58,3 +58,73 @@ ray_cc_test(
         "//src/ray/object_manager/plasma:plasma_object_store",
     ],
 )
+
+ray_cc_test(
+    name = "page_state_ledger_test",
+    size = "small",
+    srcs = ["page_state_ledger_test.cc"],
+    tags = ["team:core"],
+    deps = [
+        "//src/ray/object_manager/plasma:page_state_ledger",
+    ],
+)
+
+ray_cc_test(
+    name = "physical_page_trimmer_test",
+    size = "small",
+    srcs = ["physical_page_trimmer_test.cc"],
+    tags = ["team:core"],
+    deps = [
+        "//src/ray/object_manager/plasma:page_state_ledger",
+        "//src/ray/object_manager/plasma:physical_backing_system",
+        "//src/ray/object_manager/plasma:physical_page_trimmer",
+        "//src/ray/object_manager/plasma:plasma_allocator_interface",
+    ],
+)
+
+ray_cc_test(
+    name = "plasma_allocator_reclaim_test",
+    size = "small",
+    srcs = ["plasma_allocator_reclaim_test.cc"],
+    tags = [
+        "no_windows",
+        "team:core",
+    ],
+    deps = [
+        "//src/ray/common:id",
+        "//src/ray/common:ray_config",
+        "//src/ray/object_manager/plasma:page_state_ledger",
+        "//src/ray/object_manager/plasma:physical_backing_system",
+        "//src/ray/object_manager/plasma:physical_page_trimmer",
+        "//src/ray/object_manager/plasma:plasma_allocator",
+        "//src/ray/object_manager/plasma:plasma_malloc",
+    ],
+)
+
+ray_cc_test(
+    name = "plasma_physical_trim_store_test",
+    size = "small",
+    srcs = ["plasma_physical_trim_store_test.cc"],
+    tags = [
+        "no_windows",
+        "team:core",
+    ],
+    deps = [
+        "//src/ray/asio:instrumented_io_context",
+        "//src/ray/common:file_system_monitor",
+        "//src/ray/common:id",
+        "//src/ray/common:ray_config",
+        "//src/ray/object_manager/plasma:object_lifecycle_manager",
+        "//src/ray/object_manager/plasma:page_state_ledger",
+        "//src/ray/object_manager/plasma:physical_backing_system",
+        "//src/ray/object_manager/plasma:physical_page_trimmer",
+        "//src/ray/object_manager/plasma:plasma_allocator_interface",
+        "//src/ray/object_manager/plasma:plasma_client",
+        "//src/ray/object_manager/plasma:plasma_connection_protocol",
+        "//src/ray/object_manager/plasma:plasma_create_request_queue",
+        "//src/ray/object_manager/plasma:plasma_generated",
+        "//src/ray/object_manager/plasma:plasma_store",
+        "//src/ray/observability:fake_metric",
+        "@com_github_google_flatbuffers//:flatbuffers",
+    ],
+)

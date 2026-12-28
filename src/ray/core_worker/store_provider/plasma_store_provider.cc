@@ -423,6 +423,12 @@ StatusOr<std::string> CoreWorkerPlasmaStoreProvider::GetMemoryUsage() {
   return store_client_->GetMemoryUsage();
 }
 
+void CoreWorkerPlasmaStoreProvider::RecordMetrics() const {
+  if (store_client_ != nullptr) {
+    store_client_->RecordMetrics();
+  }
+}
+
 absl::flat_hash_map<ObjectID, std::pair<int64_t, std::string>>
 CoreWorkerPlasmaStoreProvider::UsedObjectsList() const {
   return buffer_tracker_->UsedObjects();

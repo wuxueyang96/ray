@@ -164,6 +164,12 @@ Status PlasmaErrorStatus(fb::PlasmaError plasma_error) {
     return Status::ObjectStoreFull("object does not fit in the plasma store");
   case fb::PlasmaError::OutOfDisk:
     return Status::OutOfDisk("Local disk is full");
+  case fb::PlasmaError::BackingStoreFull:
+    return Status::ObjectStoreFull(
+        "object store backing admission failed: out of tmpfs/quota capacity");
+  case fb::PlasmaError::BackingStoreError:
+    return Status::UnknownError(
+        "object store backing admission failed with an unexpected backing-store error");
   case fb::PlasmaError::UnexpectedError:
     return Status::UnknownError(
         "an unexpected error occurred, likely due to a bug in the system or caller");
