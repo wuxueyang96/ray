@@ -118,12 +118,13 @@ class PlasmaClientLatencyMetrics {
   // Re-emits the current monotonic peak latency per observed RequestType to the
   // supplied gauge. Called periodically by CoreWorker / ObjectManager so that
   // OpenTelemetry gauge clearing between export cycles does not drop the series
-  // and concurrent Record() calls can never overwrite a higher peak with a
-  // lower value.
+  // and concurrent publishes (e.g. periodic tick vs. Disconnect) cannot
+  // overwrite a newer peak with an older reading.
   void RecordPeriodicMaxLatency(ray::observability::MetricInterface &gauge) const {
     if (!RayConfig::instance().plasma_physical_trim_enabled()) {
       return;
     }
+    std::lock_guard<std::mutex> lock(publish_mutex_);
     for (size_t i = 0; i < static_cast<size_t>(PlasmaClientRequestType::kCount); ++i) {
       if (!observed_[i].load(std::memory_order_acquire)) {
         continue;
@@ -157,6 +158,7 @@ class PlasmaClientLatencyMetrics {
       max_latency_ns_;
   std::array<std::atomic<bool>, static_cast<size_t>(PlasmaClientRequestType::kCount)>
       observed_;
+  mutable std::mutex publish_mutex_;
 };
 
 // Records end-to-end client request-to-response latency tagged by RequestType
@@ -880,6 +882,9 @@ StatusOr<std::string> PlasmaClient::GetMemoryUsage() {
 void PlasmaClient::RecordMetrics() const { RecordLatencyMetrics(); }
 
 void PlasmaClient::RecordLatencyMetrics() {
+  if (!RayConfig::instance().plasma_physical_trim_enabled()) {
+    return;
+  }
   PlasmaClientLatencyMetrics::Instance().RecordPeriodicMaxLatency();
 }
 
@@ -893,6 +898,9 @@ void PlasmaClient::RecordLatencySampleForTest(const std::string &request_type,
 
 void PlasmaClient::RecordLatencyMetricsToGaugeForTest(
     ray::observability::MetricInterface &max_latency_gauge) {
+  if (!RayConfig::instance().plasma_physical_trim_enabled()) {
+    return;
+  }
   PlasmaClientLatencyMetrics::Instance().RecordPeriodicMaxLatency(max_latency_gauge);
 }
 
